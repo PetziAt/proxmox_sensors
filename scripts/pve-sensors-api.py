@@ -18,7 +18,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 CONFIG_PATH = "/etc/proxmox-sensors/sidecar.conf"
-SIDECAR_VERSION = "1.3.0"
+SIDECAR_VERSION = "1.2.0"
 SIDECAR_CAPABILITIES = ("smart-disk", "smart-extended")
 
 # defaults for the optional SMART_* settings in sidecar.conf, see load_smart_settings()
@@ -1492,8 +1492,6 @@ SMART_CACHE = SmartCache(scan_smart)
 
 
 def main():
-    if sys.argv[1:] != ["--version"]:
-        raise SystemExit("E2E TEST BUILD: intentionally broken, must be rolled back")
     global ALLOWED_IPS
     if sys.argv[1:] == ["--version"]:
         print(SIDECAR_VERSION)

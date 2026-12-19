@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "latest_stable": "1.2.0",
+  "sidecar": {
+    "url": "https://raw.githubusercontent.com/PetziAt/proxmox_sensors/39a440c37d208c2849242cb110551b0f23779240/scripts/pve-sensors-api.py",
+    "sha256": "54d95522a9cca3f542a24287a6fdf0dafeca0da126cd5c182b483dd45803d5db"
+  }
+}
