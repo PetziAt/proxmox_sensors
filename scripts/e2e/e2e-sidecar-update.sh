@@ -23,7 +23,7 @@
 set -euo pipefail
 
 FORK_RAW="https://raw.githubusercontent.com/PetziAt/proxmox_sensors"
-FEATURE_COMMIT="443be92a19e6889c6833baeacaf047cf7e5630e1"
+FEATURE_COMMIT="ea3d99bbd6349f34f313909b9e6a61fd19cb1e64"
 MANIFESTS="${FORK_RAW}/e2e-sidecar-update/scripts/e2e"
 UPDATER_URL="${FORK_RAW}/${FEATURE_COMMIT}/scripts/pve-sensors-update.py"
 
@@ -54,7 +54,7 @@ run_updater() {  # $1 = manifest name (ok|broken), $2.. = updater args
     -p NoNewPrivileges=yes -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectHome=yes \
     -p ProtectSystem=full -p ProtectKernelTunables=yes -p ProtectControlGroups=yes \
     -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" \
-    -p ReadWritePaths=/usr/local/bin -p StateDirectory=pve-sensors-update \
+    -p ReadWritePaths=/usr/local/bin -p StateDirectory=pve-sensors-update -p StateDirectoryMode=0700 \
     --setenv=E2E_MANIFEST_URL="${MANIFESTS}/manifest-${manifest}.json" \
     --setenv=E2E_CONFIG="${E2E_CONFIG_ACTIVE:-}" \
     /usr/bin/python3 "${E2E_UPDATER}" "$@"
@@ -128,7 +128,9 @@ check "$(file_version)" 1.2.0 "A installed file"
 check "$(health_version)" 1.2.0 "A running service via loopback"
 check "$(systemctl is-active "${SERVICE}" || true)" active "A service state"
 check "$(cmp -s "${STATE_DIR}/pve-sensors-api.py.bak" "${BACKUP_DIR}/pve-sensors-api.py" && echo same)" same "A backup = original"
-check "$(stat -c %a "${STATE_DIR}/pve-sensors-api.py.bak")" 644 "A backup mode"
+check "$(stat -c %a "${STATE_DIR}/pve-sensors-api.py.bak")" 600 "A backup mode"
+check "$(stat -c %a "${STATE_DIR}")" 700 "A state directory mode"
+check "$(stat -c %a /run/pve-sensors-update.lock)" 600 "A lock file mode"
 check "$([[ -e ${STATE_DIR}/pending ]] && echo present || echo absent)" absent "A pending marker"
 
 # ---- phase B: broken build, rollback ------------------------------------------
@@ -142,8 +144,10 @@ check "$([[ -e ${STATE_DIR}/pending ]] && echo present || echo absent)" absent "
 
 # ---- phase C: up to date -------------------------------------------------------
 echo; echo "==== Phase C: --check, expect up to date ===="
-rc=0; run_updater ok --check || rc=$?
+rc=0; out="$(run_updater ok --check 2>&1)" || rc=$?
+echo "${out}"
 check "${rc}" 0 "C exit code"
+check "$(grep -c 'is up to date' <<<"${out}")" 1 "C reports up to date"
 
 # ---- phase D: rejected release is not reinstalled ----------------------------
 echo; echo "==== Phase D: timer-style run, broken release again, expect no reinstall ===="
