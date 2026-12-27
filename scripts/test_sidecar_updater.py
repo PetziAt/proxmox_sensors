@@ -2,7 +2,8 @@
 
 Run: python3 -m unittest discover -s scripts -p "test_sidecar_*.py"
 
-Network, systemd and time are replaced by fakes. The fake service decides how
+Network, systemd and time are replaced by fakes. Signatures are real: every
+manifest is signed with a throwaway key created for the test run. The fake service decides how
 the Sidecar behaves after a restart from the version of the file on disk.
 """
 
@@ -11,6 +12,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -20,7 +22,34 @@ from unittest import mock
 
 UPDATER = Path(__file__).resolve().parent / "pve-sensors-update.py"
 COMMIT = "a" * 40
-URL = f"https://raw.githubusercontent.com/Javisen/proxmox_sensors/{COMMIT}/scripts/pve-sensors-api.py"
+API = "pve-sensors-api.py"
+UPDATER_NAME = "pve-sensors-update.py"
+URL = f"https://raw.githubusercontent.com/Javisen/proxmox_sensors/{COMMIT}/scripts/{API}"
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ReleaseKey:
+    """A throwaway Ed25519 key pair, never written outside a temp directory."""
+
+    def __init__(self, directory, name="key"):
+        self.private = os.path.join(directory, name + ".pem")
+        self.public = os.path.join(directory, name + ".pub")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", self.private],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", self.private, "-pubout", "-out", self.public],
+                       check=True, capture_output=True)
+        os.chmod(self.public, 0o644)
+
+    def sign(self, data):
+        with tempfile.TemporaryDirectory() as work:
+            source, target = os.path.join(work, "data"), os.path.join(work, "sig")
+            Path(source).write_bytes(data)
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.private,
+                            "-in", source, "-out", target], check=True, capture_output=True)
+            return Path(target).read_bytes()
 
 
 def load_updater():
@@ -54,6 +83,12 @@ class FakeClock:
 
 
 class UpdaterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.key_dir)
+        cls.key = ReleaseKey(cls.key_dir)
+
     def setUp(self):
         self.upd = load_updater()
         self.tmp = tempfile.mkdtemp()
@@ -69,16 +104,19 @@ class UpdaterTest(unittest.TestCase):
         u.REJECTED_PATH = os.path.join(state, "rejected")
         u.RETRIES_PATH = os.path.join(state, "retries")
         u.CONFIG_PATH = os.path.join(self.tmp, "sidecar.conf")
+        u.PUBLIC_KEY_PATH = self.key.public
         u.LOCK_PATH = os.path.join(self.tmp, "lock")
         self.write_conf("ALLOWED_IPS=10.0.0.1\nAUTO_UPDATE=true\n")
         self.put(sidecar("1.2.0"))
 
         self.new = sidecar("1.3.0")
         self.manifest = {
-            "schema_version": 1,
-            "latest_stable": "1.3.0",
-            "sidecar": {"url": URL, "sha256": hashlib.sha256(self.new).hexdigest()},
+            "schema_version": 2,
+            "version": "1.3.0",
+            "revision": COMMIT,
+            "files": {API: sha256(self.new), UPDATER_NAME: "b" * 64},
         }
+        self.signature = None  # bytes served instead of a valid signature
         self.unreachable = False
         # service model: behaviour per version on disk
         self.behaviour = {}  # version -> "ok" | "wrong_version" | "dead" | "crash_later"
@@ -112,7 +150,11 @@ class UpdaterTest(unittest.TestCase):
             raise self.upd.SourceUnavailable("network down")
         if url == self.upd.MANIFEST_URL:
             return json.dumps(self.manifest).encode()
-        self.assertEqual(url, self.manifest["sidecar"]["url"])
+        if url == self.upd.SIGNATURE_URL:
+            if self.signature is not None:
+                return self.signature
+            return self.key.sign(json.dumps(self.manifest).encode())
+        self.assertEqual(url, URL)
         return self.new
 
     def fake_restart(self):
@@ -167,11 +209,6 @@ class UpdaterTest(unittest.TestCase):
         self.assert_unchanged()
         self.assertEqual(self.restart_calls, 0)
 
-    def test_manifest_without_sidecar(self):
-        del self.manifest["sidecar"]
-        self.assertEqual(self.upd.run(), 0)
-        self.assert_unchanged()
-
     def test_up_to_date_and_no_downgrade(self):
         self.put(sidecar("1.4.0"))
         self.assertEqual(self.upd.run(), 0)
@@ -194,7 +231,7 @@ class UpdaterTest(unittest.TestCase):
 
     def test_unrecognised_version_in_download_rejected(self):
         self.new = sidecar("1.3.0-dev")
-        self.manifest["sidecar"]["sha256"] = hashlib.sha256(self.new).hexdigest()
+        self.manifest["files"][API] = sha256(self.new)
         with self.assertRaises(self.upd.UpdateError):
             self.upd.run()
         self.assert_unchanged()
@@ -211,19 +248,35 @@ class UpdaterTest(unittest.TestCase):
 
     # --- download verification ----------------------------------------------
 
-    def test_disallowed_urls(self):
-        for url in (
-            URL.replace("Javisen", "Evil"),
-            URL.replace(COMMIT, "main"),
-            URL.replace("https", "http"),
-            URL.replace(COMMIT, COMMIT[:39]),
-            URL + "?x=1",
-            f"https://example.com/{COMMIT}/scripts/pve-sensors-api.py",
-        ):
-            self.manifest["sidecar"]["url"] = url
-            with self.assertRaises(self.upd.UpdateError, msg=url):
+    def test_downloads_only_from_signed_official_commit(self):
+        self.assertEqual(self.upd.file_url(self.upd.parse_manifest(
+            json.dumps(self.manifest).encode()), API), URL)
+
+    def test_invalid_signature_rejected(self):
+        other = ReleaseKey(self.key_dir, "other")
+        raw = json.dumps(self.manifest).encode()
+        for signature in (b"", b"x" * 64, b"x" * 63, other.sign(raw), self.key.sign(raw + b" ")):
+            self.signature = signature
+            with self.assertRaisesRegex(self.upd.UpdateError, "signature"):
                 self.upd.run()
         self.assert_unchanged()
+
+    def test_missing_or_unsafe_release_key(self):
+        unsafe = os.path.join(self.tmp, "unsafe.pub")
+        shutil.copy(self.key.public, unsafe)
+        os.chmod(unsafe, 0o666)
+        link = os.path.join(self.tmp, "link.pub")
+        os.symlink(self.key.public, link)
+        for path in (os.path.join(self.tmp, "missing"), unsafe, link):
+            self.upd.PUBLIC_KEY_PATH = path
+            with self.assertRaisesRegex(self.upd.UpdateError, "release key"):
+                self.upd.run()
+        self.assert_unchanged()
+
+    def test_missing_openssl_is_a_failure(self):
+        with mock.patch.object(self.upd.subprocess, "run", side_effect=FileNotFoundError("openssl")):
+            with self.assertRaisesRegex(self.upd.UpdateError, "Cannot verify"):
+                self.upd.verify_signature(b"x", b"x" * 64, self.key.public)
 
     def test_sha256_mismatch(self):
         self.new += b"# tampered\n"
@@ -233,29 +286,41 @@ class UpdaterTest(unittest.TestCase):
 
     def test_version_mismatch(self):
         self.new = sidecar("1.2.9")
-        self.manifest["sidecar"]["sha256"] = hashlib.sha256(self.new).hexdigest()
+        self.manifest["files"][API] = sha256(self.new)
         with self.assertRaisesRegex(self.upd.UpdateError, "reports 1.2.9"):
             self.upd.run()
         self.assert_unchanged()
 
     def test_download_without_loopback_health_rejected(self):
         self.new = sidecar("1.3.0", loopback=False)
-        self.manifest["sidecar"]["sha256"] = hashlib.sha256(self.new).hexdigest()
+        self.manifest["files"][API] = sha256(self.new)
         with self.assertRaisesRegex(self.upd.UpdateError, "loopback"):
             self.upd.run()
         self.assert_unchanged()
 
     def test_invalid_manifests(self):
-        for manifest in (
-            {"schema_version": 2, "latest_stable": "1.3.0"},
-            {"schema_version": 1, "latest_stable": "v1"},
-            {"schema_version": 1, "latest_stable": "1.3.0", "sidecar": "x"},
-            {"schema_version": 1, "latest_stable": "1.3.0", "sidecar": {"url": URL, "sha256": "x"}},
+        # correctly signed, but not acceptable
+        valid = self.manifest
+        files = valid["files"]
+        for change in (
+            {"schema_version": 1}, {"schema_version": "2"}, {"version": "v1"},
+            {"version": "1.3.0-rc1"}, {"version": "1.3.0\n"}, {"revision": "main"},
+            {"revision": COMMIT[:39]}, {"files": None}, {"files": {}}, {"command": "id"},
+            {"files": {API: files[API]}}, {"files": {UPDATER_NAME: "b" * 64}},
+            {"files": {**files, API: "x"}}, {"files": {**files, API: None}},
+            {"files": {**files, "../../../etc/cron.d/x": "b" * 64}},
+            {"files": {**files, "pve-sensors.service": "b" * 64}},
+            {"files": {**files, "pve-sensors-x.sh": "b" * 64}},
         ):
-            self.manifest = manifest
-            with self.assertRaises(self.upd.UpdateError):
+            self.manifest = {**valid, **change}
+            with self.assertRaises(self.upd.UpdateError, msg=change):
                 self.upd.run()
         self.assert_unchanged()
+
+    def test_duplicate_manifest_keys_rejected(self):
+        raw = json.dumps(self.manifest).replace('"version"', '"version": "9.9.9", "version"', 1)
+        with self.assertRaisesRegex(self.upd.UpdateError, "duplicate"):
+            self.upd.parse_manifest(raw.encode())
 
     # --- successful update ---------------------------------------------------
 
@@ -403,11 +468,11 @@ class UpdaterTest(unittest.TestCase):
         self.behaviour["1.3.0"] = "dead"
         self.assertEqual(self.upd.run(), 1)
         self.new = sidecar("1.3.1")
-        self.manifest["latest_stable"] = "1.3.1"
-        self.manifest["sidecar"]["sha256"] = hashlib.sha256(self.new).hexdigest()
+        self.manifest["version"] = "1.3.1"
+        self.manifest["files"][API] = sha256(self.new)
         self.assertEqual(self.upd.run(), 0)
         self.assertEqual(self.content(), self.new)
-        self.assertFalse(self.upd.is_rejected(self.manifest["sidecar"]["sha256"]))
+        self.assertFalse(self.upd.is_rejected(self.manifest["files"][API]))
 
     def test_force_retries_rejected_release(self):
         self.behaviour["1.3.0"] = "dead"
@@ -545,8 +610,8 @@ class UpdaterTest(unittest.TestCase):
 
         def offer(data, version):
             self.new = data
-            self.manifest["latest_stable"] = version
-            self.manifest["sidecar"]["sha256"] = hashlib.sha256(data).hexdigest()
+            self.manifest["version"] = version
+            self.manifest["files"][API] = sha256(data)
 
         offer(broken, "1.4.0")
         self.assertEqual(self.upd.run(), 1)
@@ -564,8 +629,8 @@ class UpdaterTest(unittest.TestCase):
 
         def offer(data, version):
             self.new = data
-            self.manifest["latest_stable"] = version
-            self.manifest["sidecar"]["sha256"] = hashlib.sha256(data).hexdigest()
+            self.manifest["version"] = version
+            self.manifest["files"][API] = sha256(data)
 
         offer(a, "1.4.0")
         self.assertEqual(self.upd.run(), 1)
@@ -591,7 +656,7 @@ class UpdaterTest(unittest.TestCase):
             self.upd.run(force=True)
         self.upd.restart_service = original
         self.assertEqual(self.upd.run(), 0)
-        self.assertFalse(self.upd.is_rejected(self.manifest["sidecar"]["sha256"]))
+        self.assertFalse(self.upd.is_rejected(self.manifest["files"][API]))
 
     def test_restrictive_permissions_preserved(self):
         # S7
@@ -915,7 +980,9 @@ class LoopbackExceptionTest(unittest.TestCase):
                      "_handle_sensors", "_handle_smart", "_handle_smart_extended"):
             if hasattr(self.api.Handler, name):
                 setattr(self.api.Handler, name, forbidden)
-        self.api.subprocess.run = forbidden
+        patcher = mock.patch.object(self.api.subprocess, "run", forbidden)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.api.ALLOWED_IPS = frozenset()
         self.api.Handler.log_message = lambda *args: None
         server = http.server.HTTPServer(("127.0.0.1", 0), self.api.Handler)
