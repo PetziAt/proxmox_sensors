@@ -6,7 +6,7 @@ an unprivileged user and cannot install anything itself: an authenticated
 request only creates an empty file. pve-sensors-update.path then starts the
 updater, which decides on its own what to install.
 
-  GET  /info       identity of this Sidecar
+  GET  /info       identity of this Sidecar and name of its node
   GET  /trust      certificate of the local CA (used once, while pairing)
   POST /pair       exchange a one-time code for the shared secret
   GET  /challenge  one-time nonce for the next authenticated request
@@ -17,7 +17,7 @@ Every request must come from an address in ALLOWED_IPS of sidecar.conf.
 Authenticated requests carry an HMAC over method, path, nonce and time, so a
 recorded request cannot be replayed.
 
-Listens on IPv4 only for now. Monitoring on port 9000 is not affected.
+Listens on IPv4 only for now.
 """
 
 import base64
@@ -257,7 +257,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._admitted():
             return
         if self.path == "/info":
-            self._send(200, {"id": self.server.state.identity, "protocol": PROTOCOL})
+            # Proxmox VE uses the short host name as node name. Home Assistant
+            # compares it, so a code is not used for another node by mistake.
+            self._send(200, {"id": self.server.state.identity, "protocol": PROTOCOL,
+                             "node": os.uname().nodename.split(".")[0]})
         elif self.path == "/trust":
             try:
                 self._send(200, {"ca_pem": read_small_file(CA_CERT_PATH).decode("ascii")})

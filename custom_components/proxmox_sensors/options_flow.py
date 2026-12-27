@@ -33,7 +33,7 @@ from .logic.cluster_scope import (
 )
 from .logic.cluster_scope import associated_cluster_for_pve
 from .logic.sidecar_control import parse_enrollment
-from .sidecar_control import SidecarControlClient, sidecar_node_device
+from .sidecar_control import SidecarControlClient, SidecarNodeMismatch, sidecar_node_device
 from .sidecar_owner import (
     CONTROL_KEY, async_migrate_legacy_owner, control_from_enrollment,
     control_identity_owner, plan_legacy_owner_migration,
@@ -85,15 +85,19 @@ def _sidecar_is_paired(hass, target, enrollment):
         return True
 
 
-async def _async_pair_sidecar(hass, enrollment, errors):
+async def _async_pair_sidecar(hass, enrollment, errors, node_name=None):
     """Use the one-time code; return the control record to store, or None."""
     client = SidecarControlClient(
         hass, enrollment["host"], enrollment["fingerprint"], port=enrollment["port"],
     )
     try:
         ca_pem = await client.async_trust()
-        secret = await client.async_pair(enrollment["code"], enrollment["id"])
+        secret = await client.async_pair(enrollment["code"], enrollment["id"], node_name)
         return control_from_enrollment(enrollment, secret, ca_pem)
+    except SidecarNodeMismatch as err:
+        _LOGGER.warning("Sidecar pairing refused: %s", err)
+        errors["base"] = "sidecar_wrong_node"
+        return None
     except (ClientError, TimeoutError, ValueError) as err:
         _LOGGER.warning("Sidecar pairing failed: %s", err)
         errors["base"] = "sidecar_pair_failed"
@@ -286,7 +290,8 @@ class ProxmoxOptionsFlow(config_entries.OptionsFlow):
             elif _sidecar_is_paired(self.hass, target, enrollment):
                 errors["base"] = "sidecar_already_paired"
             else:
-                control = await _async_pair_sidecar(self.hass, enrollment, errors)
+                control = await _async_pair_sidecar(
+                    self.hass, enrollment, errors, target.data[CONF_NODE])
                 if control and _sidecar_is_paired(self.hass, target, enrollment):
                     errors["base"] = "sidecar_already_paired"
                 elif control:

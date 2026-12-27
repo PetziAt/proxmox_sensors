@@ -72,6 +72,8 @@ class Node:
                                 ("STATUS_PATH", "status.json"), ("MONITOR_CONFIG_PATH", "sidecar.conf")):
             setattr(self.service, attribute, str(path / name))
         self.service.REQUESTS_PER_MINUTE = 10000
+        self.service.os = SimpleNamespace(**{**vars(os), "uname": lambda: SimpleNamespace(nodename=self.hostname)})
+        self.hostname = "pve1.example"
         (path / "sidecar.conf").write_text('ALLOWED_IPS="127.0.0.1"\n')
         self.request = path / "run/request"
         self.status_file = path / "status.json"
@@ -205,7 +207,7 @@ async def act_as_updater(node, *states):
         await asyncio.sleep(0.01)
     node.request.unlink()
     for state, details in states:
-        node.status(state, **details)
+        node.status(state, requested=True, **details)
         await asyncio.sleep(0.1)
 
 
@@ -291,9 +293,21 @@ async def test_failed_pairing_changes_nothing(hass, node):
 async def test_one_sidecar_cannot_be_paired_twice(hass, node):
     first, second = await add_entry(hass, "pve1"), await add_entry(hass, "pve2")
     await pair(hass, first, node)
+    node.hostname = "pve2"
     result = await pair(hass, second, node)
     assert result["errors"] == {"base": "sidecar_already_paired"}
     assert CONTROL_KEY not in second.data
+
+
+@pytest.mark.asyncio
+async def test_code_of_another_node_is_refused_and_stays_valid(hass, node):
+    first, second = await add_entry(hass, "pve1"), await add_entry(hass, "pve2")
+    enrollment = node.setup.pair()
+    result = await run_step(hass, second, "pair_sidecar", {"enrollment": enrollment})
+    assert result["errors"] == {"base": "sidecar_wrong_node"}
+    assert CONTROL_KEY not in second.data and dict(second.options) == OPTIONS
+    result = await run_step(hass, first, "pair_sidecar", {"enrollment": enrollment})
+    assert result["type"] == "create_entry" and first.data[CONTROL_KEY]["id"] == node.id
 
 
 @pytest.mark.asyncio
@@ -346,7 +360,7 @@ async def test_install_follows_the_node_through_a_service_restart(hass, node):
         await hass.async_add_executor_job(node.start)
         await asyncio.sleep(0.1)
         hass.versions.installed = "1.3.0"
-        node.status("installed", version="1.3.0")
+        node.status("installed", version="1.3.0", requested=True)
 
     task = asyncio.create_task(updater())
     await install(hass, entity)
@@ -355,6 +369,30 @@ async def test_install_follows_the_node_through_a_service_restart(hass, node):
     state = hass.states.get(entity.entity_id)
     assert state.state == "off" and state.attributes["in_progress"] is False
     assert state.attributes["installed_version"] == "1.3.0"
+
+
+@pytest.mark.asyncio
+async def test_result_of_another_run_does_not_end_the_installation(hass, node):
+    entry = await add_entry(hass)
+    node.status("current", age=60)
+    await pair(hass, entry, node)
+    entity = update_entity(hass, node)
+    # The daily run starts right before the click. Once Home Assistant has seen it,
+    # the update entity refuses the click by itself.
+    node.status("installing")
+
+    async def runs():
+        while not node.request.exists():
+            await asyncio.sleep(0.01)
+        node.status("installed")  # still the daily run, the request is waiting
+        await asyncio.sleep(0.2)
+        await act_as_updater(node, ("checking", {}), ("failed", {"reason": "no space"}))
+
+    task = asyncio.create_task(runs())
+    with pytest.raises(HomeAssistantError) as error:
+        await install(hass, entity)
+    await task
+    assert error.value.translation_placeholders == {"reason": "no space"}
 
 
 @pytest.mark.asyncio

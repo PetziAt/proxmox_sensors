@@ -231,7 +231,8 @@ class ServerTest(ControlTestCase):
 
     def test_info_and_trust(self):
         config = json.loads(self.control_file("control.json").read_text())
-        self.assertEqual(self.call("GET", "/info"), (200, {"id": config["id"], "protocol": 1}))
+        self.assertEqual(self.call("GET", "/info"), (200, {
+            "id": config["id"], "protocol": 1, "node": os.uname().nodename.split(".")[0]}))
         self.assertEqual(self.call("GET", "/trust")[1]["ca_pem"],
                          self.control_file("ca.pem").read_text())
 
