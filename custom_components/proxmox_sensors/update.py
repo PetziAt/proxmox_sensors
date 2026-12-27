@@ -8,7 +8,7 @@ from aiohttp import ClientError, ClientResponseError
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 from .const import DOMAIN
-from .sidecar_control import SidecarControlClient, sidecar_node_device
+from .sidecar_control import SidecarControlClient, request_number, sidecar_node_device
 from .sidecar_owner import CONTROL_KEY, control_identity_owner
 from .sidecar_releases import SidecarReleaseFeed
 
@@ -136,7 +136,7 @@ class SidecarControlUpdate(UpdateEntity):
             "status": status.get("state"),
             "reason": status.get("reason"),
             "updated_at": updated_at if isinstance(updated_at, (int, float)) else 0,
-            "requested": status.get("requested") is True,
+            "requested": request_number(status.get("requested")),
         }
         # Both times come from the node, so its clock may differ from ours. A
         # killed updater never leaves "installing"; do not wait for it forever.
@@ -186,10 +186,11 @@ class SidecarControlUpdate(UpdateEntity):
         try:
             await self._async_read_status()
             before = self._status
-            await self.client.async_install()
+            request = await self.client.async_install()
         except CONTROL_ERRORS as err:
             raise _error("sidecar_unreachable", reason=_describe(err)) from err
 
+        started = False
         deadline = time.monotonic() + INSTALL_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(POLL_SECONDS)
@@ -200,8 +201,12 @@ class SidecarControlUpdate(UpdateEntity):
                 _LOGGER.debug("Waiting for the Sidecar update control: %s", _describe(err))
                 continue
             state = self._status["status"]
-            if self._status == before or not self._status["requested"]:
-                continue  # the result of an earlier run or of the daily one
+            if self._status == before:
+                continue
+            # A later run may already have replaced the result of this request.
+            started = started or self._status["requested"] >= request
+            if not started:
+                continue  # the result of an earlier request or of the daily run
             if state in ("checking", "installing", "unknown", None):
                 continue
             if state in ("installed", "current"):

@@ -205,10 +205,12 @@ async def act_as_updater(node, *states):
     """Consume the request like the node's updater and report STATES."""
     while not node.request.exists():
         await asyncio.sleep(0.01)
+    number = str(node.request.stat().st_mtime_ns)
     node.request.unlink()
     for state, details in states:
-        node.status(state, requested=True, **details)
+        node.status(state, requested=number, **details)
         await asyncio.sleep(0.1)
+    return number
 
 
 @pytest.mark.asyncio
@@ -350,7 +352,7 @@ async def test_install_follows_the_node_through_a_service_restart(hass, node):
     seen = []
 
     async def updater():
-        await act_as_updater(node, ("checking", {}), ("installing", {"target": "1.3.0"}))
+        number = await act_as_updater(node, ("checking", {}), ("installing", {"target": "1.3.0"}))
         hass.versions.installed = None
         await hass.async_add_executor_job(node.stop)
         await asyncio.sleep(0.1)
@@ -360,7 +362,7 @@ async def test_install_follows_the_node_through_a_service_restart(hass, node):
         await hass.async_add_executor_job(node.start)
         await asyncio.sleep(0.1)
         hass.versions.installed = "1.3.0"
-        node.status("installed", version="1.3.0", requested=True)
+        node.status("installed", version="1.3.0", requested=number)
 
     task = asyncio.create_task(updater())
     await install(hass, entity)
@@ -386,6 +388,9 @@ async def test_result_of_another_run_does_not_end_the_installation(hass, node):
             await asyncio.sleep(0.01)
         node.status("installed")  # still the daily run, the request is waiting
         await asyncio.sleep(0.2)
+        # an earlier request, e.g. of another Home Assistant
+        node.status("installed", requested=str(node.request.stat().st_mtime_ns - 1))
+        await asyncio.sleep(0.2)
         await act_as_updater(node, ("checking", {}), ("failed", {"reason": "no space"}))
 
     task = asyncio.create_task(runs())
@@ -393,6 +398,27 @@ async def test_result_of_another_run_does_not_end_the_installation(hass, node):
         await install(hass, entity)
     await task
     assert error.value.translation_placeholders == {"reason": "no space"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["request", "daily run"])
+async def test_result_replaced_by_a_later_run_still_ends_the_installation(hass, node, later):
+    entry = await add_entry(hass)
+    node.status("current", age=60)
+    await pair(hass, entry, node)
+    entity = update_entity(hass, node)
+
+    async def runs():
+        if later == "request":  # not even the start was seen
+            number = await act_as_updater(node)
+            node.status("current", requested=str(int(number) + 1))
+        else:
+            await act_as_updater(node, ("installing", {}))
+            node.status("current")
+
+    task = asyncio.create_task(runs())
+    await asyncio.wait_for(install(hass, entity), 5)
+    await task
 
 
 @pytest.mark.asyncio
