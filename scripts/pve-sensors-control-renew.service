@@ -1,0 +1,18 @@
+[Unit]
+Description=Renew the certificate of pve-sensors-control
+ConditionPathExists=/etc/proxmox-sensors-control/control.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/pve-sensors-control-setup renew
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/etc/proxmox-sensors-control /etc/proxmox-sensors-control-ca
