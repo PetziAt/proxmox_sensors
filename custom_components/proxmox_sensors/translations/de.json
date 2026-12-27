@@ -129,6 +129,12 @@
   },
   "options": {
     "error": {
+      "invalid_enrollment": "Geben Sie die vollständige Sidecar-Kopplungszeichenfolge ein.",
+      "sidecar_already_paired": "Dieser Sidecar oder dieser PVE-Knoten ist bereits gekoppelt.",
+      "sidecar_identity_changed": "Die Kopplungszeichenfolge gehört zu einem anderen Sidecar. Wurde der Knoten neu installiert, entfernen Sie zuerst die Kopplung und koppeln Sie ihn dann neu.",
+      "sidecar_pair_failed": "Der Sidecar-Steuerdienst konnte nicht geprüft oder gekoppelt werden. Prüfen Sie, ob Home Assistant ihn erreicht und seine Adresse in ALLOWED_IPS steht, und erzeugen Sie dann auf dem Knoten eine neue Kopplungszeichenfolge.",
+      "sidecar_node_unavailable": "Das Gerät des PVE-Knotens ist nicht verfügbar oder nicht eindeutig. Laden Sie zuerst diesen Knoten und versuchen Sie es erneut.",
+      "sidecar_registry_conflict": "Das vorhandene Sidecar-Update-Gerät hat Registry-Daten, die nicht sicher verschoben werden können. Es wurde nichts geändert.",
       "guest_discovery_unavailable": "Guest discovery is unavailable. Guest selections will be preserved.",
       "guest_selection_changed": "Guest selections changed in another Options flow. Reopen Options and try again.",
       "guest_inventory_changed": "The guest inventory changed. Reopen Options and try again.",
@@ -148,7 +154,39 @@
       "entry_not_loaded": "Integration noch nicht geladen, bitte versuche es erneut."
     },
     "step": {
+      "pair_sidecar": {
+        "title": "Sidecar-Updater koppeln",
+        "description": "Fügen Sie die einmalige Kopplungszeichenfolge ein, die der Sidecar-Installer auf dem Proxmox-Knoten anzeigt. Danach kann Home Assistant Sidecar-Updates auf diesem Knoten starten.",
+        "data": {"enrollment": "Einmalige Kopplungszeichenfolge", "sidecar_node_entry_id": "PVE-Knoten"}
+      },
+      "renew_sidecar": {
+        "title": "Sidecar-Kopplung erneuern",
+        "description": "Fügen Sie eine neue einmalige Kopplungszeichenfolge desselben Sidecars ein. Die Update-Entität bleibt erhalten.",
+        "data": {"enrollment": "Neue einmalige Kopplungszeichenfolge"}
+      },
+      "remove_sidecar": {
+        "title": "Sidecar-Kopplung entfernen",
+        "description": "Home Assistant vergisst die Kopplung und entfernt die Sidecar-Update-Entität. Der Dienst auf dem Proxmox-Knoten wird nicht verändert.",
+        "data": {"confirm": "Kopplung entfernen"}
+      },
+      "manage_sidecar": {
+        "title": "Sidecar-Kopplung verschieben",
+        "description": "Verschiebt die vorhandene Kopplung in diesen PVE-Knoten. Die Update-Entität bleibt erhalten, der separate Eintrag „Sidecar Update“ wird entfernt.",
+        "data": {"sidecar_entry_id": "Gekoppelter Sidecar"}
+      },
+      "sidecar_control_options": {
+        "title": "Sidecar-Update-Steuerung",
+        "description": "Um die Kopplung zu erneuern, erzeugen Sie auf demselben Sidecar eine neue Kopplungszeichenfolge und fügen Sie sie hier ein.",
+        "data": {"enrollment": "Neue einmalige Kopplungszeichenfolge"}
+      },
       "init": {
+        "menu_options": {
+          "settings": "Überwachungsoptionen",
+          "pair_sidecar": "Sidecar-Updater koppeln",
+          "renew_sidecar": "Sidecar-Kopplung erneuern",
+          "remove_sidecar": "Sidecar-Kopplung entfernen",
+          "manage_sidecar": "Vorhandene Sidecar-Kopplung in diesen Knoten verschieben"
+        },
         "title": "Proxmox Extended Sensors — Optionen",
         "description": "Konfiguriere die Überwachungs- und Verwaltungsoptionen für diese Integration.",
         "data": {
@@ -745,7 +783,15 @@
     "switch": {
       "smart_disk_monitoring": {"name": "SMART monitoring"},
       "smart_disk_standby": {"name": "Protect HDD standby"}
-    }
+    },
+    "update": {"sidecar_control": {"name": "Sidecar-Update", "state_attributes": {"update_status": {"name": "Update-Status"}, "update_reason": {"name": "Grund"}}}}
+  },
+  "exceptions": {
+    "sidecar_unreachable": {"message": "Das Update wurde nicht gestartet, die Sidecar-Update-Steuerung hat nicht geantwortet: {reason}"},
+    "sidecar_update_failed": {"message": "Der Sidecar wurde nicht aktualisiert: {reason}"},
+    "sidecar_update_rolled_back": {"message": "Das neue Sidecar-Release hat die Prüfung nicht bestanden, das vorherige wurde wiederhergestellt. Details: journalctl -u pve-sensors-update auf dem Knoten"},
+    "sidecar_update_rollback_failed": {"message": "Das Sidecar-Update ist fehlgeschlagen und konnte nicht rückgängig gemacht werden. Reparieren Sie den Knoten mit dem Sidecar-Installer: {reason}"},
+    "sidecar_update_timeout": {"message": "Der Knoten hat innerhalb von {minutes} Minuten kein Ergebnis gemeldet. Prüfen Sie journalctl -u pve-sensors-update auf dem Knoten"}
   },
   "selector": {"platform_type": {"options": {"pve": "Proxmox VE", "pbs": "Proxmox Backup Server", "cluster": "Proxmox-Cluster", "pdm": "Proxmox Datacenter Manager"}}, "cluster_scope_action": {"options": {"keep": "Mit dem Cluster verbunden bleiben", "independent": "Unabhängig — keine Migration von VM/LXC-Entitäten zwischen Knoten"}}},
   "issues": {"sidecar_incompatible": {"title": "Sidecar-Aktualisierung auf {node} erforderlich", "description": "Dem Sidecar auf {node} fehlt die für diese Installation erforderliche Version oder SMART-Funktion pro Datenträger. Aktualisieren Sie es anhand der offiziellen Installationsanleitung. Der Hinweis verschwindet, sobald die Kompatibilität bestätigt ist."}},

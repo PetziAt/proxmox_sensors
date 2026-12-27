@@ -62,3 +62,18 @@ jobs:
         run: systemd-analyze verify scripts/*.service scripts/*.timer scripts/*.path
       - name: Shellcheck installer
         run: shellcheck -S warning scripts/install-sidecar.sh
+
+  integration-tests:
+    name: Integration tests (Home Assistant ${{ matrix.homeassistant }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        homeassistant: ["2026.5.0", "2026.12.3"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install "homeassistant==${{ matrix.homeassistant }}" "proxmoxer>=2.0.0" pytest pytest-asyncio
+      - run: python -m pytest -q tests

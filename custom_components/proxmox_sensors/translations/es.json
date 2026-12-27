@@ -129,6 +129,12 @@
   },
   "options": {
     "error": {
+      "invalid_enrollment": "Introduce la cadena completa de emparejamiento del Sidecar.",
+      "sidecar_already_paired": "Este Sidecar o este nodo PVE ya está emparejado.",
+      "sidecar_identity_changed": "La cadena de emparejamiento pertenece a otro Sidecar. Si se reinstaló el nodo, elimina primero el emparejamiento y vuelve a emparejarlo.",
+      "sidecar_pair_failed": "No se pudo verificar o emparejar el control Sidecar. Comprueba que Home Assistant puede acceder a él y que su dirección está en ALLOWED_IPS, y genera después una nueva cadena en el nodo.",
+      "sidecar_node_unavailable": "El dispositivo del nodo PVE no está disponible o es ambiguo. Carga ese nodo e inténtalo de nuevo.",
+      "sidecar_registry_conflict": "El dispositivo de actualización del Sidecar tiene datos de Registry que impiden moverlo con seguridad. No se ha cambiado nada.",
       "guest_discovery_unavailable": "Guest discovery is unavailable. Guest selections will be preserved.",
       "guest_selection_changed": "Guest selections changed in another Options flow. Reopen Options and try again.",
       "guest_inventory_changed": "The guest inventory changed. Reopen Options and try again.",
@@ -148,7 +154,39 @@
       "entry_not_loaded": "La integración aún no se ha cargado, inténtalo de nuevo."
     },
     "step": {
+      "pair_sidecar": {
+        "title": "Emparejar actualizador del Sidecar",
+        "description": "Pega la cadena de un solo uso que muestra el instalador del Sidecar en el nodo Proxmox. Después, Home Assistant podrá iniciar actualizaciones del Sidecar en ese nodo.",
+        "data": {"enrollment": "Cadena de emparejamiento de un solo uso", "sidecar_node_entry_id": "Nodo PVE"}
+      },
+      "renew_sidecar": {
+        "title": "Renovar emparejamiento del Sidecar",
+        "description": "Pega una nueva cadena de un solo uso del mismo Sidecar. Se conserva la entidad de actualización.",
+        "data": {"enrollment": "Nueva cadena de emparejamiento de un solo uso"}
+      },
+      "remove_sidecar": {
+        "title": "Eliminar emparejamiento del Sidecar",
+        "description": "Home Assistant olvida el emparejamiento y elimina la entidad de actualización del Sidecar. El servicio del nodo Proxmox no se modifica.",
+        "data": {"confirm": "Eliminar el emparejamiento"}
+      },
+      "manage_sidecar": {
+        "title": "Trasladar emparejamiento del Sidecar",
+        "description": "Traslada el emparejamiento existente a este nodo PVE. Se conserva la entidad de actualización y se elimina la entrada Sidecar Update independiente.",
+        "data": {"sidecar_entry_id": "Sidecar emparejado"}
+      },
+      "sidecar_control_options": {
+        "title": "Control de actualizaciones del Sidecar",
+        "description": "Para renovar el emparejamiento, genera una nueva cadena en este mismo Sidecar y pégala aquí.",
+        "data": {"enrollment": "Nueva cadena de emparejamiento de un solo uso"}
+      },
       "init": {
+        "menu_options": {
+          "settings": "Opciones de monitorización",
+          "pair_sidecar": "Emparejar actualizador del Sidecar",
+          "renew_sidecar": "Renovar emparejamiento del Sidecar",
+          "remove_sidecar": "Eliminar emparejamiento del Sidecar",
+          "manage_sidecar": "Trasladar el emparejamiento existente a este nodo"
+        },
         "title": "Proxmox Extended Sensors — Opciones",
         "description": "Configura las opciones de monitorización y gestión para esta integración.",
         "data": {
@@ -746,7 +784,15 @@
     "switch": {
       "smart_disk_monitoring": {"name": "Monitorización SMART"},
       "smart_disk_standby": {"name": "Proteger reposo del HDD"}
-    }
+    },
+    "update": {"sidecar_control": {"name": "Actualización del Sidecar", "state_attributes": {"update_status": {"name": "Estado de actualización"}, "update_reason": {"name": "Motivo"}}}}
+  },
+  "exceptions": {
+    "sidecar_unreachable": {"message": "La actualización no se inició, el control Sidecar no respondió: {reason}"},
+    "sidecar_update_failed": {"message": "El Sidecar no se actualizó: {reason}"},
+    "sidecar_update_rolled_back": {"message": "La nueva versión del Sidecar no superó la comprobación y se restauró la anterior. Detalles: journalctl -u pve-sensors-update en el nodo"},
+    "sidecar_update_rollback_failed": {"message": "La actualización del Sidecar falló y no se pudo deshacer. Repara el nodo con el instalador del Sidecar: {reason}"},
+    "sidecar_update_timeout": {"message": "El nodo no comunicó ningún resultado en {minutes} minutos. Comprueba journalctl -u pve-sensors-update en el nodo"}
   },
   "selector": {"platform_type": {"options": {"pve": "Proxmox VE", "pbs": "Proxmox Backup Server", "cluster": "Clúster Proxmox", "pdm": "Proxmox Datacenter Manager"}}, "cluster_scope_action": {"options": {"keep": "Mantener asociado al clúster", "independent": "Independiente — sin migración de entidades VM/LXC entre nodos"}}},
   "issues": {
