@@ -222,9 +222,10 @@ class InstallerTest(unittest.TestCase):
 
     # --- running the installer ----------------------------------------------------
 
-    def install(self, *answers, stage_left=False):
+    def install(self, *answers, stage_left=False, close_at=None):
         """Run the installer on a terminal. ANSWERS are typed at the prompts, "" keeps
-        the default, a leading ^U replaces it. Returns (exit code, output)."""
+        the default, a leading ^U replaces it. The terminal is closed as soon as it
+        shows CLOSE_AT. Returns (exit code, output)."""
         pid, terminal = pty.fork()
         if pid == 0:
             env = {"SANDBOX": str(self.root), "HOME": "/root", "TERM": "dumb", "LC_ALL": "C",
@@ -244,6 +245,8 @@ class InstallerTest(unittest.TestCase):
                 if not data:
                     break
                 output += data
+                if close_at and close_at in output:
+                    break
             elif prompt.search(output[answered:]):
                 self.assertTrue(answers, f"unexpected prompt: {output[-300:]!r}")
                 answered = len(output)
@@ -573,6 +576,83 @@ if command == "is-active" and units[0].endswith(".timer") and not os.path.exists
             self.assert_installed(files)
             self.assertIn("AUTO_UPDATE=true", self.config())
             self.assertIn("pve-sensors-update-recover.service", self.enabled())
+
+    def test_closed_terminal_during_the_update_leaves_a_complete_package(self):
+        for legacy in (False, True):
+            self.setUp()
+            if legacy:
+                self.legacy_installation()
+            files = self.publish()
+            _, output = self.install("\x1510.0.0.1", "y", "", close_at=b"Installing and verifying")
+            self.assertIn("Installing", output)
+            self.assert_installed(files)
+            self.assertEqual(self.running_version(), "1.2.0")
+            self.assertIn("AUTO_UPDATE=true", self.config())
+            self.assertTrue(self.path("etc/proxmox-sensors/update-public.pem").exists())
+            self.assertLessEqual({"pve-sensors.service", "pve-sensors-update.timer",
+                                  "pve-sensors-update-recover.service"}, self.enabled())
+
+    def test_shutdown_during_the_check_undoes_the_installation(self):
+        # The shutdown begins when the new Sidecar is to be started.
+        stub = SYSTEMCTL.replace("code = 0\n", """code = 0
+if command == "is-system-running":
+    print("stopping" if os.path.exists(state + "stopping") else "running")
+    sys.exit(0)
+if command == "restart" and units == ["pve-sensors.service"]:
+    open(state + "stopping", "w").close()
+    stop(units[0])
+    sys.exit(1)
+""", 1)
+        for first in (True, False):
+            self.setUp()
+            if not first:
+                self.publish("1.1.0")
+                self.assertEqual(self.install("\x1510.0.0.1", "", "")[0], 0)
+            before = self.snapshot()
+            self.publish()
+            (self.root / "tools/systemctl").write_text(stub)
+            code, output = self.install("\x1510.9.9.9", "y", "")
+            self.assertNotEqual(code, 0, output)
+            self.assertEqual(self.snapshot(), before)
+            state = self.path("var/lib/pve-sensors-update")
+            self.assertFalse((state / "rejected").exists())
+            self.assertEqual((state / "pending").exists(), not first)
+            # The next boot
+            (self.root / "tools/systemctl").write_text(SYSTEMCTL)
+            if not first:
+                env = {**os.environ, "SANDBOX": str(self.root),
+                       "PATH": f"{self.root}/tools:{os.environ['PATH']}"}
+                subprocess.run(["python3", str(self.path("usr/local/sbin/pve-sensors-update")),
+                                "--resume"], env=env, check=True, stdout=subprocess.DEVNULL)
+                self.assertFalse((state / "pending").exists())
+                self.assertEqual(self.running_version(), "1.1.0")
+                self.assertEqual(self.snapshot(), before)
+            self.assertFalse((state / "rejected").exists())
+
+    def test_signals_are_ignored_only_while_files_change(self):
+        # Every systemctl call notes whether the installer ignores SIGTERM.
+        def record(extra=""):
+            (self.root / "tools/systemctl").write_text(SYSTEMCTL.replace("code = 0\n", f"""code = 0
+with open(f"/proc/{{os.getppid()}}/status") as handle:
+    ignored = int(next(l for l in handle if l.startswith("SigIgn")).split()[1], 16) >> 14 & 1
+open(state + "signals", "a").write(f"{{ignored}} {{' '.join(args)}}\\n")
+{extra}
+""", 1))
+
+        self.publish()
+        record()
+        self.assertEqual(self.install("10.0.0.1", "y", "")[0], 0)
+        calls = self.path("systemd/signals").read_text().splitlines()
+        self.assertIn("1 enable pve-sensors-update-recover.service", calls)
+        self.assertIn("0 enable pve-sensors-update.timer", calls)
+        self.setUp()
+        self.legacy_installation()
+        self.publish()
+        record('if args == ["enable", "pve-sensors.service"]: sys.exit(1)')
+        self.assertEqual(self.install("", "", "")[0], 1)
+        calls = self.path("systemd/signals").read_text().splitlines()
+        self.assertIn("0 enable pve-sensors.service", calls)
+        self.assertIn("1 restart pve-sensors.service", calls)
 
     def test_configuration_changed_during_the_questions_is_not_overwritten(self):
         self.legacy_installation()
