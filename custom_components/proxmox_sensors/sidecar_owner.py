@@ -1,5 +1,6 @@
 """Move a paired Sidecar updater into its explicitly selected PVE entry."""
 
+import asyncio
 from dataclasses import dataclass
 
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -104,6 +105,19 @@ def plan_legacy_owner_migration(hass, pve_entry, legacy_entry):
     )
 
 
+async def _async_remove_entry(hass, entry_id):
+    """Remove an entry completely, even if the caller is cancelled meanwhile.
+
+    Home Assistant would otherwise stop between removing the entry and saving that.
+    """
+    removal = asyncio.ensure_future(hass.config_entries.async_remove(entry_id))
+    try:
+        await asyncio.shield(removal)
+    except asyncio.CancelledError:
+        await asyncio.wait([removal])
+        raise
+
+
 async def async_migrate_legacy_owner(hass, plan):
     """Keep the old entry until the PVE update entity loads successfully."""
     pve, old = plan.pve_entry, plan.legacy_entry
@@ -136,7 +150,10 @@ async def async_migrate_legacy_owner(hass, plan):
                 raise ValueError("PVE update entity Registry was not preserved")
             if row.disabled_by is None and hass.states.get(plan.entity_id) is None:
                 raise ValueError("PVE update entity did not load")
+        await _async_remove_entry(hass, old.entry_id)
     except BaseException:  # also a cancelled options flow must not leave two owners
+        if hass.config_entries.async_get_entry(old.entry_id) is None:
+            raise  # the old entry is gone, the PVE entry is the only owner
         await hass.config_entries.async_unload(pve.entry_id)
         if moved:
             entities.async_update_entity(
@@ -150,4 +167,3 @@ async def async_migrate_legacy_owner(hass, plan):
         raise
     finally:
         handoffs.pop(plan.control["id"], None)
-    await hass.config_entries.async_remove(old.entry_id)

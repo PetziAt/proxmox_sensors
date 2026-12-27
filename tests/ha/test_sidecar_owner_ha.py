@@ -144,6 +144,62 @@ async def test_cancelled_migration_leaves_one_owner(boundary):
     hass.config_entries.async_remove.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True])
+async def test_removal_that_fails_or_is_cancelled_inside_leaves_one_owner(removed):
+    hass, pve, legacy, row, entities, patches = _migration_case()
+    original = dict(pve.data)
+    remove = hass.config_entries.async_remove.side_effect
+
+    async def cancelled(entry_id):
+        if removed:
+            await remove(entry_id)
+        raise asyncio.CancelledError
+
+    hass.config_entries.async_remove.side_effect = cancelled
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        with pytest.raises(asyncio.CancelledError):
+            await async_migrate_legacy_owner(hass, plan)
+    entries = hass.config_entries.async_entries("proxmox_sensors")
+    if removed:
+        assert entries == [pve] and pve.data[CONTROL_KEY]
+        assert row.config_entry_id == pve.entry_id and row.device_id == "node-device"
+    else:
+        assert legacy in entries and pve.data == original
+        assert row.config_entry_id == legacy.entry_id and row.device_id == "old-device"
+    assert hass.data["proxmox_sensors"]["_sidecar_owner_handoff"] == {}
+
+
+@pytest.mark.asyncio
+async def test_flow_cancelled_during_the_removal_waits_until_it_is_complete():
+    hass, pve, legacy, _row, _entities, patches = _migration_case()
+    remove = hass.config_entries.async_remove.side_effect
+    started, proceed, steps = asyncio.Event(), asyncio.Event(), []
+
+    async def slow(entry_id):
+        started.set()
+        await proceed.wait()
+        steps.append(hass.data["proxmox_sensors"]["_sidecar_owner_handoff"].copy())
+        await remove(entry_id)
+        await asyncio.sleep(0)
+        steps.append("cleaned up")
+
+    hass.config_entries.async_remove.side_effect = slow
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        task = asyncio.create_task(async_migrate_legacy_owner(hass, plan))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert steps == [{plan.control["id"]: (legacy.entry_id, pve.entry_id)}, "cleaned up"]
+    assert hass.config_entries.async_entries("proxmox_sensors") == [pve]
+    assert pve.data[CONTROL_KEY]
+
+
 @pytest.mark.parametrize("conflict", ["customized", "owner", "extra_entity"])
 def test_legacy_migration_conflicts_cause_zero_mutations(conflict):
     hass, pve, legacy, row, entities, patches = _migration_case(
