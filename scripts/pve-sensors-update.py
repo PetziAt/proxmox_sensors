@@ -504,12 +504,16 @@ def parse_manifest(raw):
     return {"version": version, "revision": revision, "files": files}
 
 
+def verified_release(manifest, signature):
+    check_public_key(PUBLIC_KEY_PATH)
+    verify_signature(manifest, signature, PUBLIC_KEY_PATH)
+    return parse_manifest(manifest)
+
+
 def fetch_release():
     check_public_key(PUBLIC_KEY_PATH)
     manifest = fetch(MANIFEST_URL, MANIFEST_MAX_BYTES)
-    signature = fetch(SIGNATURE_URL, SIGNATURE_BYTES)
-    verify_signature(manifest, signature, PUBLIC_KEY_PATH)
-    return parse_manifest(manifest)
+    return verified_release(manifest, fetch(SIGNATURE_URL, SIGNATURE_BYTES))
 
 
 def package_id(release):
@@ -843,6 +847,13 @@ def rollback(pending, reject=True):
             except (OSError, UpdateError) as err:
                 log(f"Could not mark {pending['target']} as rejected: {err}")
         restore_files(pending["files"])
+        if pending.get("fresh"):
+            # First installation: there is nothing to go back to.
+            systemctl("stop", SERVICE)
+            clear_pending()
+            log("Installation undone")
+            write_status("rolled_back", target=pending["target"])
+            return EXIT_FAILED
         # Always restart: the failed build may still run, and without a health
         # check "active" cannot tell it apart from the restored one. A failed
         # systemctl is only logged, the verification decides.
@@ -902,7 +913,7 @@ def resume_pending(pending):
     return EXIT_OK, True
 
 
-def install(release, contents, changes, previous, previous_loopback):
+def install(release, contents, changes, previous, previous_loopback, fresh=False):
     create_backups(changes)
     pending = {
         "journal": JOURNAL_VERSION,
@@ -910,6 +921,7 @@ def install(release, contents, changes, previous, previous_loopback):
         "id": package_id(release),
         "previous": previous,
         "previous_loopback": previous_loopback,
+        "fresh": fresh,
         # Only require the control service to run afterwards if it did before.
         "control": control_ready(),
         "files": changes,
@@ -935,14 +947,18 @@ def install(release, contents, changes, previous, previous_loopback):
         verified = False
     if not verified:
         log("Update failed verification")
-        return rollback(pending)
+        # Without changed files (installer rerun), the release is not to blame.
+        return rollback(pending, reject=bool(changes))
     try:
         install_files(updater, contents)
     except Exception as err:  # noqa: BLE001
         log(f"Cannot install files: {err}")
         return rollback(pending, reject=False)
+    if fresh:
+        return finish_update(pending, f"Sidecar {release['version']} installed")
     if previous == release["version"]:
-        return finish_update(pending, f"Sidecar {previous} repaired")
+        return finish_update(pending, f"Sidecar {previous} verified"
+                             + (", files repaired" if changes else ""))
     return finish_update(
         pending, f"Sidecar updated from {previous or 'Legacy'} to {release['version']}")
 
@@ -1007,9 +1023,49 @@ def run(force=False, check_only=False, resume_only=False):
     return install(release, contents, changes, previous, previous_loopback)
 
 
-def open_lock():
+def install_from(directory):
+    """Install the release that install-sidecar.sh downloaded to DIRECTORY.
+
+    An administrator runs the installer on purpose, so unlike an update this
+    also replaces development builds, newer versions and rejected releases, and
+    it is the way out of an update that could not be finished or undone.
+    """
+    release = verified_release(*(
+        read_file(os.path.join(directory, os.path.basename(url)))
+        for url in (MANIFEST_URL, SIGNATURE_URL)))
+    contents = {name: read_file(os.path.join(directory, name)) for name in release["files"]}
+    for name, data in contents.items():
+        verify_file(name, data, release)
+
+    try:
+        pending = read_pending()
+        if pending is not None:
+            resume_pending(pending)
+    except UpdateError as err:
+        log(str(err))
+    clear_pending()
+
+    fresh, previous, previous_loopback = False, None, False
+    try:
+        previous, previous_loopback = inspect_file(SIDECAR_PATH)
+    except FileNotFoundError:
+        fresh = True
+    except UpdateError as err:
+        log(f"Replacing the installed Sidecar: {err}")
+    return install(release, contents, find_changes(release), previous, previous_loopback, fresh)
+
+
+def open_lock(inherited=None):
     """Open the lock file privately (0600): a lock that other users can open
-    could be held by them and block every update and installer run."""
+    could be held by them and block every update and installer run.
+
+    INHERITED is the installer's descriptor of the same file. Locking it again
+    succeeds because both processes share the open file.
+    """
+    if inherited is not None:
+        if not os.path.samestat(os.fstat(inherited), os.stat(LOCK_PATH)):
+            raise SystemExit(f"--lock-fd is not {LOCK_PATH}")
+        return os.fdopen(os.dup(inherited), "w")
     fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
     os.fchmod(fd, 0o600)
     return os.fdopen(fd, "w")
@@ -1055,6 +1111,9 @@ def main(argv=None):
         "--force", action="store_true",
         help="run even if AUTO_UPDATE is not enabled, and retry a rejected release"
     )
+    # Used by install-sidecar.sh, which already holds the lock.
+    group.add_argument("--install-from", metavar="DIRECTORY", help=argparse.SUPPRESS)
+    parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if os.geteuid() != 0:
@@ -1063,8 +1122,8 @@ def main(argv=None):
 
     # An explicit click counts like --force: it works without AUTO_UPDATE and may
     # retry a release that failed before.
-    requested = not args.check and not args.resume and consume_request()
-    with open_lock() as lock_file:
+    requested = not (args.check or args.resume or args.install_from) and consume_request()
+    with open_lock(args.lock_fd) as lock_file:
         if not take_lock(lock_file, REQUEST_LOCK_SECONDS if requested else 0):
             log("Another pve-sensors-update or installer run is in progress, retrying next run")
             if requested:
@@ -1073,7 +1132,11 @@ def main(argv=None):
         try:
             if not args.check:
                 remove_stale_temp_files()
-            result = run(force=args.force or requested, check_only=args.check, resume_only=args.resume)
+            if args.install_from:
+                result = install_from(args.install_from)
+            else:
+                result = run(force=args.force or requested, check_only=args.check,
+                             resume_only=args.resume)
         except SourceUnavailable as err:
             if args.check:
                 log(f"Release source unavailable: {err}")

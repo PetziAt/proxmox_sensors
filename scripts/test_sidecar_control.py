@@ -154,6 +154,19 @@ class SetupTest(ControlTestCase):
         with self.assertRaisesRegex(self.setup_tool.SetupError, "missing"):
             self.configure()
 
+    def test_draft_installation_keeps_its_ca(self):
+        self.configure()
+        bundle = self.tmp / "ca" / "ca-bundle.pem"
+        key, cert = bundle.read_bytes().split(b"-----BEGIN CERTIFICATE-----")
+        (self.tmp / "ca" / "ca.key").write_bytes(key)
+        (self.tmp / "ca" / "ca.pem").write_bytes(b"-----BEGIN CERTIFICATE-----" + cert)
+        bundle.unlink()
+        self.control_file("server.pem").unlink()
+        before = self.control_file("ca.pem").read_bytes()
+        self.configure()
+        self.assertEqual(self.control_file("ca.pem").read_bytes(), before)
+        self.assertTrue(self.setup_tool.certificate_valid("127.0.0.1", 0))
+
     def test_pair_needs_configuration_and_running_service(self):
         with self.assertRaisesRegex(self.setup_tool.SetupError, "not set up"):
             self.setup_tool.pair()

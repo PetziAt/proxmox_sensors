@@ -143,6 +143,10 @@ def certificate_part(pem):
 def ensure_ca(gid):
     """The local CA that Home Assistant pins. Created once, key and certificate
     in one root-only file."""
+    draft_files = [os.path.join(CA_DIR, name) for name in ("ca.key", "ca.pem")]
+    if not os.path.exists(ca_bundle_path()) and all(map(os.path.exists, draft_files)):
+        # Test installations of the first draft kept them apart. Keep the pairing.
+        write_file(ca_bundle_path(), b"".join(map(read_file, draft_files)), 0o600, os.getegid())
     if not os.path.exists(ca_bundle_path()):
         if os.path.exists(control_path(CA_CERT_NAME)):
             raise SetupError(f"{ca_bundle_path()} is missing. Restore it, or delete {CONTROL_DIR} "

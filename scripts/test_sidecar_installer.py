@@ -1,0 +1,473 @@
+"""Tests for scripts/install-sidecar.sh in a sandbox.
+
+Run as root: python3 -m unittest discover -s scripts -p "test_sidecar_*.py"
+
+The real installer, updater, API and control service run on a real terminal, but
+every path is moved into a temp directory, ports and waiting times are changed,
+and curl, systemctl and account tools are replaced by small stand-ins. Releases
+are signed with a throwaway key.
+"""
+
+import hashlib
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+COMMIT = "c" * 40
+PACKAGE_RE = re.compile(r"pve-sensors(?:-[a-z0-9]+)+\.(?:py|service|timer|path)")
+KEY = "sidecar-update-public.pem"
+MANIFEST = "sidecar-update-manifest.json"
+CONTROL = "pve-sensors-control.service"
+
+# Serves $SANDBOX/web/<path below the repository>. A file "status" there forces
+# an HTTP status, a file "offline" a connection error.
+CURL = r'''#!/usr/bin/env python3
+import os, shutil, sys, urllib.request
+args = sys.argv[1:]
+url = next(a for a in args if a.startswith("http"))
+if url.startswith("http://127.0.0.1"):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        sys.stdout.write(opener.open(url, timeout=3).read().decode())
+    except OSError:
+        sys.exit(7)
+    sys.exit(0)
+web = os.environ["SANDBOX"] + "/web/"
+prefix = "https://raw.githubusercontent.com/Javisen/proxmox_sensors/"
+assert url.startswith(prefix), url
+if os.path.exists(web + "offline"):
+    sys.exit(6)
+source, target = web + url[len(prefix):], args[args.index("-o") + 1]
+status = "200" if os.path.exists(source) else "404"
+if os.path.exists(web + "status"):
+    status = open(web + "status").read()
+if "-w" in args:
+    sys.stdout.write(status)
+elif status != "200":
+    sys.exit(22)
+if status == "200":
+    shutil.copy(source, target)
+'''
+
+# Starts the two services for real, keeps "enabled" and call log as files.
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+root = os.environ["SANDBOX"]
+state = root + "/systemd/"
+args = [a for a in sys.argv[1:] if not a.startswith("-")]
+flags = [a for a in sys.argv[1:] if a.startswith("-")]
+command, units = args[0], args[1:]
+open(state + "log", "a").write(" ".join(sys.argv[1:]) + "\n")
+programs = {"pve-sensors.service": root + "/usr/local/bin/pve-sensors-api.py",
+            "pve-sensors-control.service": root + "/usr/local/sbin/pve-sensors-control"}
+def pid(unit):
+    if unit not in programs:  # timers and path units are only marked as active
+        return os.path.exists(state + unit + ".active")
+    try:
+        number = int(open(state + unit + ".pid").read())
+        with open(f"/proc/{number}/stat") as handle:
+            return number if handle.read().rsplit(")", 1)[1].split()[0] != "Z" else None
+    except (OSError, ValueError):
+        return None
+def stop(unit):
+    if unit not in programs:
+        if pid(unit):
+            os.unlink(state + unit + ".active")
+        return
+    number = pid(unit)
+    if number:
+        os.kill(number, signal.SIGKILL)
+        while pid(unit):
+            time.sleep(0.01)
+    if os.path.exists(state + unit + ".pid"):
+        os.unlink(state + unit + ".pid")
+def start(unit):
+    if not os.path.exists(root + "/etc/systemd/system/" + unit):
+        return 5
+    if unit in programs:
+        if unit == "pve-sensors-control.service":
+            os.makedirs(root + "/run/pve-sensors-update", exist_ok=True)
+        log = open(state + unit + ".out", "a")
+        process = subprocess.Popen([sys.executable, programs[unit]], stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=log, start_new_session=True, close_fds=True)
+        open(state + unit + ".pid", "w").write(str(process.pid))
+        time.sleep(0.3)
+    else:
+        open(state + unit + ".active", "w").close()
+    return 0
+code = 0
+if command == "is-active":
+    code = 0 if pid(units[0]) else 3
+elif command == "is-enabled":
+    code = 0 if os.path.exists(state + units[0] + ".enabled") else 1
+elif command == "show":
+    print(0)
+elif command in ("enable", "disable"):
+    for unit in units:
+        if command == "enable" and not os.path.exists(root + "/etc/systemd/system/" + unit):
+            sys.exit(1)
+        path = state + unit + ".enabled"
+        if command == "enable":
+            open(path, "w").close()
+            if "--now" in flags:
+                code = start(unit) or code
+        else:
+            if os.path.exists(path):
+                os.unlink(path)
+            if "--now" in flags:
+                stop(unit)
+elif command == "stop":
+    for unit in units:
+        stop(unit)
+elif command in ("restart", "try-restart"):
+    for unit in units:
+        if command == "restart" or pid(unit):
+            stop(unit)
+            code = start(unit) or code
+sys.exit(code)
+'''
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@unittest.skipUnless(os.geteuid() == 0, "needs root")
+class InstallerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.keys = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.keys)
+        for name in ("release", "other"):
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out",
+                            str(cls.keys / f"{name}.pem")], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(cls.keys / f"{name}.pem"), "-pubout",
+                            "-out", str(cls.keys / f"{name}.pub")], check=True, capture_output=True)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="installer-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(self.stop_services)
+        for name in ("usr/local/bin", "usr/local/sbin", "etc/systemd/system", "run", "var/lib",
+                     "var/tmp", "tools", "systemd", "web/main/scripts", f"web/{COMMIT}/scripts"):
+            (self.root / name).mkdir(parents=True)
+        self.api_port, self.control_port = free_port(), free_port()
+        tools = {"curl": CURL, "systemctl": SYSTEMCTL, "sensors": "#!/bin/sh\n",
+                 "getent": "#!/bin/sh\ntest -e $SANDBOX/user\n",
+                 "useradd": "#!/bin/sh\necho \"$@\" > $SANDBOX/user\n",
+                 "ip": "#!/bin/sh\necho '10.0.0.1 via 10.0.0.2 dev x src 127.0.0.1 uid 0'\n"}
+        for name, text in tools.items():
+            (self.root / "tools" / name).write_text(text)
+            (self.root / "tools" / name).chmod(0o755)
+        self.installer = self.root / "install-sidecar.sh"
+        self.installer.write_text(self.adapt("install-sidecar.sh"))
+
+    def stop_services(self):
+        for path in (self.root / "systemd").glob("*.pid"):
+            number = int(path.read_text())
+            try:
+                os.kill(number, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    # --- releases -------------------------------------------------------------
+
+    def adapt(self, name):
+        """A repository file with paths, ports and waiting times of the sandbox."""
+        text = (SCRIPTS / name).read_text()
+        for directory in ("/usr/local/", "/etc/", "/run/", "/var/"):
+            text = re.sub(rf"(?<![\w$}}{{/]){directory}", f"{self.root}{directory}", text)
+        text = text.replace("127.0.0.1:9000", f"127.0.0.1:{self.api_port}")
+        if name == "pve-sensors-api.py":
+            text = text.replace("port = 9000", f"port = {self.api_port}")
+        text = text.replace("STABILITY_SECONDS = 15", "STABILITY_SECONDS = 0.3")
+        text = text.replace("START_TIMEOUT_SECONDS = 30", "START_TIMEOUT_SECONDS = 3")
+        text = text.replace("sleep 10\n", "sleep 0.3\n").replace("i < 30", "i < 3")
+        text = text.replace("sleep 2\n", "sleep 0.3\n")
+        # The service account does not exist here, everything runs as root.
+        text = text.replace("if os.geteuid() == 0:\n        raise SystemExit(", "if False:\n        raise SystemExit(")
+        text = text.replace("        entry = pwd.getpwnam(ACCOUNT)", "        entry = pwd.getpwnam('root')")
+        return text
+
+    def publish(self, version="1.2.0", key="release", api=None):
+        files = {}
+        for path in SCRIPTS.iterdir():
+            if PACKAGE_RE.fullmatch(path.name):
+                text = self.adapt(path.name)
+                if path.name == "pve-sensors-api.py":
+                    text = api or re.sub(r'(?m)^SIDECAR_VERSION = .*$', f'SIDECAR_VERSION = "{version}"', text)
+                (self.root / "web" / COMMIT / "scripts" / path.name).write_text(text)
+                files[path.name] = hashlib.sha256(text.encode()).hexdigest()
+        main = self.root / "web/main/scripts"
+        (main / MANIFEST).write_text(json.dumps(
+            {"schema_version": 2, "version": version, "revision": COMMIT, "files": files}))
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(self.keys / f"{key}.pem"),
+                        "-in", str(main / MANIFEST), "-out", str(main / (MANIFEST + ".sig"))], check=True)
+        shutil.copy(self.keys / f"{key}.pub", main / KEY)
+        return files
+
+    # --- running the installer ----------------------------------------------------
+
+    def install(self, *answers):
+        """Run the installer on a terminal. ANSWERS are typed at the prompts, "" keeps
+        the default, a leading ^U replaces it. Returns (exit code, output)."""
+        pid, terminal = pty.fork()
+        if pid == 0:
+            env = {"SANDBOX": str(self.root), "HOME": "/root", "TERM": "dumb", "LC_ALL": "C",
+                   "PATH": f"{self.root}/tools:{os.environ['PATH']}"}
+            os.execvpe("bash", ["bash", str(self.installer)], env)
+        output, answers = b"", list(answers)
+        prompt = re.compile(rb"(Allowed IP\(s\)|\[y/N\]|\[Y/n\]|for Home Assistant|update service): [^\n]*$")
+        deadline = time.monotonic() + 30
+        answered = 0
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([terminal], [], [], 0.15)
+            if ready:
+                try:
+                    data = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                output += data
+            elif prompt.search(output[answered:]):
+                self.assertTrue(answers, f"unexpected prompt: {output[-300:]!r}")
+                answered = len(output)
+                answer = answers.pop(0)
+                os.write(terminal, answer.encode() + b"\n")
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail(f"installer did not finish: {output[-1500:].decode(errors='replace')}")
+        os.close(terminal)
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        text = output.decode(errors="replace")
+        self.assertEqual(answers, [], text)
+        self.assertEqual(list((self.root / "var/tmp").iterdir()), [], "stage directory left behind")
+        return code, text
+
+    def path(self, name):
+        return self.root / name
+
+    def config(self):
+        return self.path("etc/proxmox-sensors/sidecar.conf").read_text().splitlines()
+
+    def enabled(self):
+        return {p.name.removesuffix(".enabled") for p in (self.root / "systemd").glob("*.enabled")}
+
+    def running_version(self):
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"http://127.0.0.1:{self.api_port}/health?compat=1", timeout=3) as response:
+                return json.loads(response.read())["version"]
+        except OSError:
+            return None
+
+    def snapshot(self):
+        """Every installed file with content and mode, without state and logs."""
+        result = {}
+        for base in ("usr", "etc"):
+            for path in self.path(base).rglob("*"):
+                if path.is_file():
+                    result[str(path)] = (path.read_bytes(), path.stat().st_mode)
+        return result
+
+    def assert_installed(self, files):
+        for name, digest in files.items():
+            if name == "pve-sensors-api.py":
+                path = self.path("usr/local/bin") / name
+            elif name.endswith(".py"):
+                path = self.path("usr/local/sbin") / name[:-3]
+            else:
+                path = self.path("etc/systemd/system") / name
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest, name)
+
+    # --- tests ------------------------------------------------------------------
+
+    def test_fresh_installation_with_defaults(self):
+        files = self.publish()
+        code, output = self.install("10.0.0.1, 2001:db8::5", "", "")
+        self.assertEqual(code, 0, output)
+        self.assert_installed(files)
+        self.assertEqual(self.running_version(), "1.2.0")
+        # both options stay off
+        self.assertEqual(self.config(), ["ALLOWED_IPS=10.0.0.1,2001:db8::5", "AUTO_UPDATE=false"])
+        self.assertEqual(self.enabled(), {"pve-sensors.service", "pve-sensors-update-recover.service"})
+        self.assertFalse(self.path("etc/proxmox-sensors-control").exists())
+        self.assertFalse(self.path("user").exists())
+        self.assertEqual(self.path("etc/proxmox-sensors/update-public.pem").read_bytes(),
+                         (self.keys / "release.pub").read_bytes())
+
+    def test_both_options(self):
+        self.publish()
+        code, output = self.install("10.0.0.1", "y", "y", "", f"\x15{self.control_port}")
+        self.assertEqual(code, 0, output)
+        self.assertIn("AUTO_UPDATE=true", self.config())
+        self.assertEqual(self.enabled(), {
+            "pve-sensors.service", "pve-sensors-update.timer", "pve-sensors-update-recover.service",
+            CONTROL, "pve-sensors-update.path", "pve-sensors-control-renew.timer"})
+        self.assertRegex(output, rf"pes-sidecar://127\.0\.0\.1:{self.control_port}/[0-9a-f-]+\?fp=")
+        ca = self.path("etc/proxmox-sensors-control/ca.pem")
+        context = ssl.create_default_context(cafile=str(ca))
+        with socket.create_connection(("127.0.0.1", self.control_port), timeout=3) as raw:
+            with context.wrap_socket(raw, server_hostname="127.0.0.1") as connection:
+                connection.sendall(b"GET /info HTTP/1.0\r\n\r\n")
+                self.assertIn(b" 403 ", connection.recv(100))
+        self.assertTrue(self.path("user").exists())
+
+        # Rerun with a new release: defaults keep everything, also the identity.
+        identity = self.path("etc/proxmox-sensors-control/control.json").read_bytes()
+        files = self.publish("1.3.0")
+        code, output = self.install("", "", "", "", "")
+        self.assertEqual(code, 0, output)
+        self.assert_installed(files)
+        self.assertEqual(self.running_version(), "1.3.0")
+        self.assertEqual(self.path("etc/proxmox-sensors-control/control.json").read_bytes(), identity)
+        self.assertIn("stays valid", output)
+        self.assertNotIn("pes-sidecar://", output)
+
+        # And off again.
+        code, output = self.install("", "n", "n")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.enabled(), {"pve-sensors.service", "pve-sensors-update-recover.service"})
+
+    def test_remote_updates_need_an_ipv4_address(self):
+        self.publish()
+        code, output = self.install("2001:db8::5", "", "y")
+        self.assertEqual(code, 1)
+        self.assertIn("at least one IPv4", output)
+        self.assertEqual(self.snapshot(), {})
+
+    def legacy_installation(self):
+        """A node with the last release before signed updates and own settings."""
+        api = self.adapt("pve-sensors-api.py")
+        api = re.sub(r'(?m)^SIDECAR_VERSION = .*$', 'SIDECAR_VERSION = "1.1.1"', api)
+        api = re.sub(r'(?m)^LOOPBACK_HEALTH_PATH = .*$', 'LOOPBACK_HEALTH_PATH = "/none"', api)
+        self.path("usr/local/bin/pve-sensors-api.py").write_text(api)
+        self.path("usr/local/bin/pve-sensors-api.py").chmod(0o700)
+        self.path("etc/proxmox-sensors").mkdir()
+        self.path("etc/proxmox-sensors/sidecar.conf").write_text(
+            "# mine\nALLOWED_IPS=10.0.0.9\nSMART_CACHE_TTL=77\n")
+        self.path("etc/systemd/system/pve-sensors.service").write_text("[Service]\n# mine\n")
+        env = {**os.environ, "SANDBOX": str(self.root)}
+        for command in ("enable", "restart"):
+            subprocess.run([str(self.root / "tools/systemctl"), command, "pve-sensors.service"],
+                           check=True, env=env)
+
+    def test_upgrade_keeps_configuration(self):
+        self.legacy_installation()
+        files = self.publish()
+        code, output = self.install("", "", "")
+        self.assertEqual(code, 0, output)
+        self.assert_installed(files)
+        self.assertEqual(self.config(), ["# mine", "SMART_CACHE_TTL=77", "ALLOWED_IPS=10.0.0.9",
+                                         "AUTO_UPDATE=false"])
+        mode = self.path("usr/local/bin/pve-sensors-api.py").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o700)
+
+    def test_broken_release_restores_everything(self):
+        self.legacy_installation()
+        before = self.snapshot()
+        self.publish(api='SIDECAR_VERSION = "1.2.0"\nLOOPBACK_HEALTH_PATH = "/health?compat=1"\n'
+                         "raise SystemExit(1)\n")
+        code, output = self.install("\x1510.0.0.1", "y", "")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.enabled(), {"pve-sensors.service"})
+        pid = self.path("systemd/pve-sensors.service.pid").read_text()
+        self.assertTrue(os.path.exists(f"/proc/{pid}"))
+
+    def test_broken_first_installation_leaves_nothing(self):
+        self.publish(api='SIDECAR_VERSION = "1.2.0"\nLOOPBACK_HEALTH_PATH = "/health?compat=1"\n'
+                         "raise SystemExit(1)\n")
+        code, output = self.install("10.0.0.1", "", "")
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.snapshot(), {})
+        self.assertEqual(self.enabled(), set())
+
+    def test_nothing_changes_without_a_valid_release(self):
+        web = self.path("web/main/scripts")
+
+        def tampered_file():
+            path = self.path(f"web/{COMMIT}/scripts/pve-sensors-control.py")
+            path.write_text(path.read_text() + "# tampered\n")
+
+        cases = {
+            "signature is not valid": lambda: (web / MANIFEST).write_text(
+                (web / MANIFEST).read_text() + " "),
+            "checksum mismatch": tampered_file,
+            "cannot download": lambda: (web / (MANIFEST + ".sig")).unlink(),
+            "HTTP 500": lambda: self.path("web/status").write_text("500"),
+            "cannot reach": lambda: self.path("web/offline").touch(),
+        }
+        self.legacy_installation()
+        before = self.snapshot()
+        for message, damage in cases.items():
+            self.publish()
+            damage()
+            code, output = self.install()
+            self.assertEqual(code, 1, output)
+            self.assertIn(message, output)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_changed_release_key_is_refused(self):
+        self.publish()
+        self.assertEqual(self.install("10.0.0.1", "", "")[0], 0)
+        before = self.snapshot()
+        self.publish("1.3.0", key="other")
+        code, output = self.install()
+        self.assertEqual(code, 1, output)
+        self.assertIn("release key", output)
+        # and no way back to unsigned installations either
+        (self.path("web/main/scripts") / MANIFEST).unlink()
+        code, output = self.install()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_without_signed_release_only_monitoring(self):
+        (self.path("web/main/scripts") / "pve-sensors-api.py").write_text(
+            self.adapt("pve-sensors-api.py"))
+        code, output = self.install("10.0.0.1")
+        self.assertEqual(code, 0, output)
+        self.assertIn("monitoring service only", output)
+        self.assertEqual(self.enabled(), {"pve-sensors.service"})
+        self.assertIsNotNone(self.running_version())
+        self.assertFalse(self.path("etc/proxmox-sensors/update-public.pem").exists())
+
+    def test_failing_control_service_does_not_affect_monitoring(self):
+        self.publish()
+        (self.root / "tools/useradd").write_text("#!/bin/sh\nexit 1\n")
+        code, output = self.install("10.0.0.1", "", "y", "", f"\x15{self.control_port}")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Monitoring is not affected", output)
+        self.assertEqual(self.running_version(), "1.2.0")
+        self.assertNotIn(CONTROL, self.enabled())
+
+    def test_repairs_an_update_that_cannot_be_resumed(self):
+        files = self.publish()
+        self.assertEqual(self.install("10.0.0.1", "", "")[0], 0)
+        pending = self.path("var/lib/pve-sensors-update/pending")
+        pending.write_text("{broken")
+        self.path("usr/local/sbin/pve-sensors-control").write_text("broken")
+        code, output = self.install("", "", "")
+        self.assertEqual(code, 0, output)
+        self.assert_installed(files)
+        self.assertFalse(pending.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
