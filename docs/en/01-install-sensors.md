@@ -102,9 +102,9 @@ journalctl -u pve-sensors-update.service   # update log
 systemctl list-timers pve-sensors-update.timer   # next scheduled run
 ```
 
-Exit codes: `0` up to date, updated, or a non-release build left alone; `1` update aborted (e.g. invalid signature, checksum mismatch) or rolled back; `2` rollback failed (run the installer to repair the node); `3` temporary problem such as an unreachable release source or an installer run in progress (retried on the next run, not reported as a failure). If the release source stays unreachable for 7 runs in a row, the run ends with `1` so the problem shows up in `systemctl --failed`. `--check` only inspects: its exit `0` means the check worked, not that the Sidecar is up to date. Read its output for that.
+Exit codes: `0` up to date, updated, or a non-release build left alone; `1` update aborted (e.g. invalid signature, checksum mismatch) or rolled back; `2` rollback failed, or files were changed by hand during an update (the next run tries again; run the installer to repair the node); `3` temporary problem such as an unreachable release source or an installer run in progress (retried on the next run, not reported as a failure). If the release source stays unreachable for 7 runs in a row, the run ends with `1` so the problem shows up in `systemctl --failed`. `--check` only inspects: its exit `0` means the check worked, not that the Sidecar is up to date. Read its output for that.
 
-The updater keeps its state (backup, rejected releases, an interrupted update) in `/var/lib/pve-sensors-update/`, readable by root only. The installer replaces any installed version, also a development build, a newer version or a release that failed before, and clears an interrupted update.
+The updater keeps its state (backup, rejected releases, an interrupted update) in `/var/lib/pve-sensors-update/`, readable by root only. The installer also replaces a development build or a release that failed before, and repairs an update that could be neither finished nor undone. It keeps a newer version and only applies your settings. To install the older stable release on purpose, delete `/usr/local/bin/pve-sensors-api.py` first.
 
 **Proxy:** systemd services don't read proxy settings from apt or `/etc/environment`. If the node reaches the internet only through a proxy, add it to the update service:
 
@@ -130,7 +130,7 @@ If you enable this option, the installer starts a second service, `pve-sensors-c
 **Pair Home Assistant:**
 
 1. The installer prints a one-time code that starts with `pes-sidecar://`. It is valid for 10 minutes.
-2. In Home Assistant, open **Settings → Devices & services → Proxmox Extended Sensors**, open the options of the PVE entry of this node and choose **Pair Sidecar updater**. In the options of a CLUSTER entry, also select the node. Make sure it is the node the code comes from.
+2. In Home Assistant, open **Settings → Devices & services → Proxmox Extended Sensors**, open the options of the PVE entry of this node and choose **Pair Sidecar updater**. In the options of a CLUSTER entry, also select the node. A code from a node with a different name is refused. If several of your nodes have the same name, for example `pve`, make sure that you select the right one.
 3. Paste the code.
 
 The node device then has a **Sidecar update** entity. It shows a running update and, if one failed, the reason. The **Sidecar Update** sensor stays as it is.

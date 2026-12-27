@@ -48,7 +48,8 @@ SIDECAR_PATH = "/usr/local/bin/pve-sensors-api.py"
 SBIN_DIR = "/usr/local/sbin"
 UNIT_DIR = "/etc/systemd/system"
 STATE_DIR = "/var/lib/pve-sensors-update"
-# Previous version of every file changed by the last update.
+# Previous version of every file changed by the last update. If the installer repairs
+# an update that could not be undone, its backups go to backup-2 and so on.
 BACKUP_DIR = os.path.join(STATE_DIR, "backup")
 # Journal of an update in progress.
 PENDING_PATH = os.path.join(STATE_DIR, "pending")
@@ -80,6 +81,7 @@ REQUIRED_FILES = (API_FILE, UPDATER_FILE)
 # Names a release may contain. pve-sensors.service is deliberately not among
 # them: the monitoring unit belongs to the administrator.
 PACKAGE_NAME_RE = re.compile(r"pve-sensors(?:-[a-z0-9]+)+\.(?:py|service|timer|path)")
+BACKUP_NAME_RE = re.compile(r"backup(?:-[0-9]+)?")
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
 VERSION_RE = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -88,8 +90,9 @@ LOOPBACK_HEALTH_PATH = "/health?compat=1"
 HEALTH_URL = "http://127.0.0.1:9000" + LOOPBACK_HEALTH_PATH
 START_TIMEOUT_SECONDS = 30
 CONTROL_TIMEOUT_SECONDS = 10
-# An update requested in Home Assistant waits for a running installer.
-REQUEST_LOCK_SECONDS = 300
+# An update requested in Home Assistant and the recovery at boot wait for a
+# running installer. The daily run simply tries again the next day.
+LOCK_WAIT_SECONDS = 300
 STABILITY_SECONDS = 15
 MANIFEST_MAX_BYTES = 8192
 HEALTH_MAX_BYTES = 4096
@@ -126,6 +129,10 @@ class SourceUnavailable(UpdateError):
 
 class UnknownVersion(UpdateError):
     pass
+
+
+# Whether Home Assistant asked for this run or for the update it resumes.
+_requested = False
 
 
 def log(message):
@@ -222,10 +229,10 @@ def atomic_write(path, data, mode, owner=None):
         with os.fdopen(fd, "wb") as tmp_file:
             tmp_file.write(data)
             tmp_file.flush()
+            if owner is not None:
+                os.fchown(tmp_file.fileno(), *owner)
+            os.fchmod(tmp_file.fileno(), mode)
             os.fsync(tmp_file.fileno())
-        if owner is not None:
-            os.chown(tmp_path, *owner)
-        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except BaseException:
         if os.path.exists(tmp_path):
@@ -255,6 +262,9 @@ def write_state(path, payload):
 def write_status(state, **details):
     """Publish the state for the control service. Never fails an update."""
     payload = {"state": state, "updated_at": time.time(), **details}
+    if _requested:
+        # Home Assistant must not take the result of another run for its own.
+        payload["requested"] = True
     try:
         atomic_write(STATUS_PATH, json.dumps(payload).encode(), 0o644)
     except OSError as err:
@@ -290,6 +300,7 @@ def read_pending():
         raise UpdateError(_broken_marker(err)) from err
     if not isinstance(pending, dict) or pending.get("journal") != JOURNAL_VERSION \
             or not all(isinstance(pending.get(key), str) for key in ("target", "id")) \
+            or not BACKUP_NAME_RE.fullmatch(str(pending.get("backup", "backup"))) \
             or not isinstance(pending.get("files"), list) \
             or not all(_valid_journal_file(entry) for entry in pending["files"]):
         raise UpdateError(_broken_marker("unexpected content"))
@@ -351,6 +362,16 @@ def unmark_rejected(release_id):
         write_state(REJECTED_PATH, {"rejected": remaining})
     else:
         _remove(REJECTED_PATH)
+
+
+def record_rejection(pending):
+    """Remember outside the journal that this release failed. False if that failed."""
+    try:
+        mark_rejected(pending["id"], pending["target"])
+        return True
+    except (OSError, UpdateError) as err:
+        log(f"Could not mark {pending['target']} as rejected: {err}")
+        return False
 
 
 def is_rejected(release_id):
@@ -621,20 +642,30 @@ def find_changes(release):
     return changes
 
 
-def backup_path(entry):
-    return os.path.join(BACKUP_DIR, entry["name"])
+def backup_directory(pending):
+    return os.path.join(STATE_DIR, pending.get("backup", os.path.basename(BACKUP_DIR)))
 
 
-def create_backups(entries):
+def create_backups(entries, keep_existing=False):
+    """Save the files that are about to change. Returns the name of the directory."""
     ensure_state_dir()
-    shutil.rmtree(BACKUP_DIR, ignore_errors=True)
-    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    directory = BACKUP_DIR
+    if keep_existing:
+        number = 1
+        while os.path.lexists(directory):
+            number += 1
+            directory = f"{BACKUP_DIR}-{number}"
+    else:
+        for path in glob.glob(glob.escape(BACKUP_DIR) + "*"):
+            shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
     for entry in entries:
         if entry["old"] is not None:
             data = read_file(entry["path"])
             if hashlib.sha256(data).hexdigest() != entry["old"]:
                 raise UpdateError(f"{entry['path']} changed during the update")
-            atomic_write(backup_path(entry), data, 0o600)
+            atomic_write(os.path.join(directory, entry["name"]), data, 0o600)
+    return os.path.basename(directory)
 
 
 def install_files(entries, contents):
@@ -642,9 +673,9 @@ def install_files(entries, contents):
         atomic_write(entry["path"], contents[entry["name"]], entry["mode"], tuple(entry["owner"]))
 
 
-def restore_files(entries):
+def restore_files(pending):
     """Bring every file back to its state before the update."""
-    for entry in entries:
+    for entry in pending["files"]:
         path = entry["path"]
         if file_digest(path) == entry["old"]:
             continue
@@ -652,9 +683,10 @@ def restore_files(entries):
             _remove(path)
             sync_directory(os.path.dirname(path))
             continue
-        data = read_file(backup_path(entry))
+        backup = os.path.join(backup_directory(pending), entry["name"])
+        data = read_file(backup)
         if hashlib.sha256(data).hexdigest() != entry["old"]:
-            raise UpdateError(f"Backup {backup_path(entry)} is damaged")
+            raise UpdateError(f"Backup {backup} is damaged")
         atomic_write(path, data, entry["mode"], tuple(entry["owner"]))
 
 
@@ -733,7 +765,7 @@ def activate(pending):
     still has to be restarted when e.g. daemon-reload timed out.
     """
     success = True
-    units = [entry["name"] for entry in pending["files"] if is_unit(entry["name"])]
+    units = [entry for entry in pending["files"] if is_unit(entry["name"])]
     if units:
         result = systemctl("daemon-reload")
         if result.returncode != 0:
@@ -741,9 +773,13 @@ def activate(pending):
             success = False
         # Running timers and path units keep their old settings until restarted.
         # try-restart leaves units alone that the administrator did not enable.
-        for name in units:
-            if name.endswith((".timer", ".path")):
-                systemctl("try-restart", name)
+        for entry in units:
+            # A rollback removes units that the release added.
+            if entry["name"].endswith((".timer", ".path")) and os.path.exists(entry["path"]):
+                result = systemctl("try-restart", entry["name"])
+                if result.returncode != 0:
+                    log(f"systemctl try-restart {entry['name']} failed: {result.stderr.strip()}")
+                    success = False
     if not restart_service():
         success = False
     if pending.get("control"):
@@ -838,39 +874,61 @@ def rollback(pending, reject=True):
     label = previous or "Legacy"
     try:
         log(f"Rolling back to {label}")
+        recorded = True
         if reject:
-            # Stored outside the journal as well, so it survives the rollback.
             pending["rejected"] = True
             try:
                 write_pending(pending)
-                mark_rejected(pending["id"], pending["target"])
-            except (OSError, UpdateError) as err:
-                log(f"Could not mark {pending['target']} as rejected: {err}")
-        restore_files(pending["files"])
+            except OSError as err:
+                log(f"Could not update the journal: {err}")
+            # Stored outside the journal as well, so it survives the rollback.
+            recorded = record_rejection(pending)
+        restore_files(pending)
         if pending.get("fresh"):
             # First installation: there is nothing to go back to.
-            systemctl("stop", SERVICE)
-            clear_pending()
+            if systemctl("stop", SERVICE).returncode != 0:
+                raise UpdateError(f"cannot stop {SERVICE}")
             log("Installation undone")
-            write_status("rolled_back", target=pending["target"])
-            return EXIT_FAILED
-        # Always restart: the failed build may still run, and without a health
-        # check "active" cannot tell it apart from the restored one. A failed
-        # systemctl is only logged, the verification decides.
-        activate(pending)
-        if verify_release(previous, bool(pending.get("previous_loopback")),
-                          bool(pending.get("control"))):
-            clear_pending()
+            return finish_rollback(pending, recorded)
+        # Always restart, and insist on it: the failed build may still run, and
+        # without a health check nothing tells it apart from the restored one.
+        if activate(pending) and verify_release(
+                previous, bool(pending.get("previous_loopback")), bool(pending.get("control"))):
             log(f"Rolled back to {label}")
-            write_status("rolled_back", version=previous, target=pending["target"])
-            return EXIT_FAILED
+            return finish_rollback(pending, recorded)
         reason = f"{SERVICE} does not run properly after the rollback"
     except Exception as err:  # noqa: BLE001 - any failure here needs a human
         reason = str(err)
-    log(f"Rollback failed: {reason}. Check {SERVICE} manually, backups are in {BACKUP_DIR}")
+    log(f"Rollback failed: {reason}. The next run tries again. Check {SERVICE}, "
+        f"backups are in {backup_directory(pending)}")
     write_status("rollback_failed", version=previous, target=pending["target"],
                  reason=reason[:300])
     return EXIT_ROLLBACK_FAILED
+
+
+def finish_rollback(pending, recorded):
+    """The node is back to the state before the update. Close the journal, unless
+    it still holds something that must not get lost."""
+    superseded = pending.get("superseded")
+    if superseded:
+        # This was the repair of an update that could not be undone, and the node
+        # is as incomplete as before it. Its journal and backups are the way back.
+        write_pending(superseded)
+        reason = f"the interrupted update to {superseded['target']} is still not undone"
+        log(f"Repair undone, {reason}")
+        write_status("rollback_failed", target=pending["target"], reason=reason)
+        return EXIT_ROLLBACK_FAILED
+    write_status("rolled_back", version=pending.get("previous"), target=pending["target"])
+    if recorded or record_rejection(pending):
+        clear_pending()
+        return EXIT_FAILED
+    log("Keeping the journal until the rejection can be stored")
+    pending["restored"] = True
+    try:
+        write_pending(pending)
+    except OSError as err:
+        log(f"Could not update the journal: {err}")
+    return EXIT_FAILED
 
 
 def resume_pending(pending):
@@ -879,22 +937,24 @@ def resume_pending(pending):
     Returns (exit code, undone): undone means the node is back to the state
     before the update and the release may be installed again.
     """
+    global _requested
+    _requested = _requested or bool(pending.get("requested"))
     target, entries = pending["target"], pending["files"]
+    if pending.get("restored"):
+        log(f"{target} failed and was undone, only its rejection is not stored yet")
+        return finish_rollback(pending, False), False
     log(f"Found interrupted update to {target}, checking it")
     write_status("installing", target=target)
     installed = [file_digest(entry["path"]) for entry in entries]
     foreign = [entry["path"] for entry, digest in zip(entries, installed)
                if digest not in (entry["old"], entry["new"])]
     if foreign:
-        # Replaced outside the updater. Leave everything as it is.
-        clear_pending()
-        log(f"{', '.join(foreign)} changed outside the updater, discarding interrupted update")
-        if not service_active():
-            log(f"{SERVICE} is not running: check it manually")
-            write_status("rollback_failed", target=target, reason=f"{SERVICE} is not running")
-            return EXIT_ROLLBACK_FAILED, False
-        write_status("failed", target=target, reason="files were changed outside the updater")
-        return EXIT_OK, False
+        # Not ours to overwrite, but the package may be a mixture of two releases.
+        reason = f"{', '.join(foreign)} changed outside the updater during an update"
+        log(f"{reason}. Nothing was touched. Run the Sidecar installer again to install "
+            f"a complete release, backups are in {backup_directory(pending)}")
+        write_status("rollback_failed", target=target, reason=reason[:300])
+        return EXIT_ROLLBACK_FAILED, False
     if pending.get("rejected"):
         log(f"{target} already failed verification")
         return rollback(pending), False
@@ -913,15 +973,23 @@ def resume_pending(pending):
     return EXIT_OK, True
 
 
-def install(release, contents, changes, previous, previous_loopback, fresh=False):
-    create_backups(changes)
+def install(release, contents, changes, previous, previous_loopback, fresh=False,
+            superseded=None, keep_backups=False):
+    """Install CHANGES and verify the result, or undo everything.
+
+    SUPERSEDED is the journal of an update that could not be finished or undone.
+    It comes back if this installation fails as well.
+    """
     pending = {
+        "backup": create_backups(changes, keep_existing=bool(superseded) or keep_backups),
         "journal": JOURNAL_VERSION,
         "target": release["version"],
         "id": package_id(release),
         "previous": previous,
         "previous_loopback": previous_loopback,
         "fresh": fresh,
+        "requested": _requested,
+        "superseded": superseded,
         # Only require the control service to run afterwards if it did before.
         "control": control_ready(),
         "files": changes,
@@ -1027,8 +1095,9 @@ def install_from(directory):
     """Install the release that install-sidecar.sh downloaded to DIRECTORY.
 
     An administrator runs the installer on purpose, so unlike an update this
-    also replaces development builds, newer versions and rejected releases, and
-    it is the way out of an update that could not be finished or undone.
+    also replaces development builds and rejected releases, and it is the way out
+    of an update that could not be finished or undone. A newer Sidecar is kept:
+    it is only restarted and verified, so that changed settings take effect.
     """
     release = verified_release(*(
         read_file(os.path.join(directory, os.path.basename(url)))
@@ -1037,13 +1106,18 @@ def install_from(directory):
     for name, data in contents.items():
         verify_file(name, data, release)
 
+    # The old journal stays until the new one replaces it.
+    unresolved, unreadable = None, False
     try:
         pending = read_pending()
         if pending is not None:
             resume_pending(pending)
+            unresolved = read_pending()
+            if unresolved and unresolved.get("restored"):
+                unresolved = None  # nothing left to undo
     except UpdateError as err:
         log(str(err))
-    clear_pending()
+        unreadable = True
 
     fresh, previous, previous_loopback = False, None, False
     try:
@@ -1052,7 +1126,17 @@ def install_from(directory):
         fresh = True
     except UpdateError as err:
         log(f"Replacing the installed Sidecar: {err}")
-    return install(release, contents, find_changes(release), previous, previous_loopback, fresh)
+    changes = find_changes(release)
+    if previous is not None and parse_version(previous) > parse_version(release["version"]):
+        missing = [entry["path"] for entry in changes if entry["old"] is None]
+        if unresolved or unreadable or missing:
+            raise UpdateError(
+                f"Sidecar {previous} is newer than the latest stable {release['version']}, but "
+                f"incomplete. To replace it, delete {SIDECAR_PATH} and run the installer again")
+        log(f"Sidecar {previous} is newer than the latest stable {release['version']}, keeping it")
+        release, changes = {**release, "version": previous}, []
+    return install(release, contents, changes, previous, previous_loopback, fresh,
+                   superseded=unresolved, keep_backups=unreadable)
 
 
 def open_lock(inherited=None):
@@ -1098,6 +1182,7 @@ def consume_request():
 
 
 def main(argv=None):
+    global _requested
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -1123,8 +1208,9 @@ def main(argv=None):
     # An explicit click counts like --force: it works without AUTO_UPDATE and may
     # retry a release that failed before.
     requested = not (args.check or args.resume or args.install_from) and consume_request()
+    _requested = requested
     with open_lock(args.lock_fd) as lock_file:
-        if not take_lock(lock_file, REQUEST_LOCK_SECONDS if requested else 0):
+        if not take_lock(lock_file, LOCK_WAIT_SECONDS if requested or args.resume else 0):
             log("Another pve-sensors-update or installer run is in progress, retrying next run")
             if requested:
                 write_status("failed", reason="another update or installer run is in progress")

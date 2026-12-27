@@ -54,6 +54,26 @@ def _pinned_ca_context(ca_pem):
     return context
 
 
+class SidecarNodeMismatch(ValueError):
+    """The enrollment string was created on another Proxmox VE node."""
+
+
+async def _read_json(response, limit=4096):
+    """Read a whole JSON object. One read() may return only the first part."""
+    raw = b""
+    while len(raw) <= limit:
+        chunk = await response.content.read(limit + 1 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    if len(raw) > limit:
+        raise ValueError("Sidecar response too large")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid Sidecar response")
+    return payload
+
+
 class SidecarControlClient:
     def __init__(self, hass, host, fingerprint, secret=None, port=9443, ca_pem=None):
         self.hass = hass
@@ -78,13 +98,7 @@ class SidecarControlClient:
             options["data"] = b""
         async with session.request(method, f"https://{self.host}:{self.port}{path}", **options) as response:
             response.raise_for_status()
-            raw = await response.content.read(4097)
-            if len(raw) > 4096:
-                raise ValueError("Sidecar control response too large")
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                raise ValueError("Invalid Sidecar control response")
-            return payload
+            return await _read_json(response)
 
     async def async_info(self):
         return await self._request("GET", "/info")
@@ -101,10 +115,13 @@ class SidecarControlClient:
         await self.async_info()
         return ca_pem
 
-    async def async_pair(self, code, expected_id):
+    async def async_pair(self, code, expected_id, node_name=None):
+        """Use the one-time code, but only if NODE_NAME (if given) is the right node."""
         info = await self.async_info()
         if info.get("id") != expected_id or info.get("protocol") != 1:
             raise ValueError("Sidecar control identity mismatch")
+        if node_name is not None and str(info.get("node")).lower() != node_name.lower():
+            raise SidecarNodeMismatch(f"Sidecar runs on {info.get('node')!r}, not on {node_name!r}")
         result = await self._request("POST", "/pair", json_body={"code": code})
         if result.get("id") != expected_id:
             raise ValueError("Sidecar control pairing identity mismatch")
@@ -136,11 +153,7 @@ class SidecarControlClient:
             timeout=ClientTimeout(total=5),
         ) as response:
             response.raise_for_status()
-            raw = await response.content.read(4097)
-            if len(raw) > 4096:
-                raise ValueError("Sidecar compatibility response too large")
-            payload = json.loads(raw)
-            version = payload.get("version") if isinstance(payload, dict) else None
+            version = (await _read_json(response)).get("version")
             if not isinstance(version, str):
                 raise ValueError("Invalid Sidecar version response")
             return version

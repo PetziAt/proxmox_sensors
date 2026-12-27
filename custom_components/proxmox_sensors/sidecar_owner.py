@@ -136,7 +136,7 @@ async def async_migrate_legacy_owner(hass, plan):
                 raise ValueError("PVE update entity Registry was not preserved")
             if row.disabled_by is None and hass.states.get(plan.entity_id) is None:
                 raise ValueError("PVE update entity did not load")
-    except Exception:
+    except BaseException:  # also a cancelled options flow must not leave two owners
         await hass.config_entries.async_unload(pve.entry_id)
         if moved:
             entities.async_update_entity(

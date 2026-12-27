@@ -1,5 +1,6 @@
 """Sidecar control ownership and legacy Registry migration regressions."""
 
+import asyncio
 import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -117,6 +118,30 @@ async def test_migration_restores_old_owner_if_pve_update_entity_does_not_load()
     assert legacy in hass.config_entries.async_entries("proxmox_sensors")
     hass.config_entries.async_remove.assert_not_awaited()
     assert hass.data["proxmox_sensors"]["_sidecar_owner_handoff"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["unload", "reload"])
+async def test_cancelled_migration_leaves_one_owner(boundary):
+    hass, pve, legacy, row, entities, patches = _migration_case()
+    original = dict(pve.data)
+    calls = []
+
+    async def cancelled_once(_entry_id):
+        calls.append(1)
+        if len(calls) == 1:
+            raise asyncio.CancelledError
+        return True
+
+    setattr(hass.config_entries, f"async_{boundary}", cancelled_once)
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        with pytest.raises(asyncio.CancelledError):
+            await async_migrate_legacy_owner(hass, plan)
+    assert pve.data == original
+    assert row.config_entry_id == legacy.entry_id and row.device_id == "old-device"
+    assert legacy in hass.config_entries.async_entries("proxmox_sensors")
+    hass.config_entries.async_remove.assert_not_awaited()
 
 
 @pytest.mark.parametrize("conflict", ["customized", "owner", "extra_entity"])
