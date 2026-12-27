@@ -1,0 +1,10 @@
+[Unit]
+Description=Start a Sidecar update requested by Home Assistant
+
+# Created by pve-sensors-control after it authenticated the request.
+[Path]
+PathExists=/run/pve-sensors-update/request
+Unit=pve-sensors-update.service
+
+[Install]
+WantedBy=multi-user.target

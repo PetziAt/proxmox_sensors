@@ -112,6 +112,7 @@ class UpdaterTest(unittest.TestCase):
         u.SIDECAR_PATH = os.path.join(bin_dir, "pve-sensors-api.py")
         u.STATE_DIR = state
         u.BACKUP_DIR = os.path.join(state, "backup")
+        u.REQUEST_PATH = os.path.join(self.tmp, "request")
         u.STATUS_PATH = os.path.join(self.tmp, "status.json")
         u.PENDING_PATH = os.path.join(state, "pending")
         u.REJECTED_PATH = os.path.join(state, "rejected")
@@ -148,6 +149,7 @@ class UpdaterTest(unittest.TestCase):
         self.fetched = []
 
         u.systemctl = self.fake_systemctl
+        u.control_answers = lambda: self.control_active
         u.fetch = self.fake_fetch
         u.restart_service = self.fake_restart
         u.service_active = lambda service=None: (
@@ -970,6 +972,45 @@ class UpdaterTest(unittest.TestCase):
             self.assertEqual(self.run_main(), 1, change)
             self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
         self.assertEqual(self.package(), self.old_package())
+
+    # --- requests from Home Assistant -------------------------------------------
+
+    def request(self):
+        Path(self.upd.REQUEST_PATH).touch()
+
+    def test_request_works_without_auto_update_and_is_used_once(self):
+        self.write_conf("AUTO_UPDATE=false\n")
+        self.request()
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.package(), self.new_package())
+        self.assertFalse(os.path.exists(self.upd.REQUEST_PATH))
+
+    def test_request_may_retry_a_rejected_release(self):
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.run_main(), 1)
+        self.behaviour["1.3.0"] = "ok"
+        self.assertEqual(self.run_main(), 1)
+        self.request()
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_check_and_resume_leave_the_request(self):
+        self.request()
+        self.run_main("--check")
+        self.run_main("--resume")
+        self.assertTrue(os.path.exists(self.upd.REQUEST_PATH))
+        self.assert_unchanged()
+
+    def test_request_waits_for_the_installer(self):
+        import fcntl
+        self.request()
+        with open(self.upd.LOCK_PATH, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.run_main(), 3)
+            self.assertGreaterEqual(self.upd.time.now, self.upd.REQUEST_LOCK_SECONDS)
+        # removed all the same: the path unit must not start an endless loop
+        self.assertFalse(os.path.exists(self.upd.REQUEST_PATH))
+        self.assertEqual(self.status()["state"], "failed")
 
     # --- published status -------------------------------------------------------
 

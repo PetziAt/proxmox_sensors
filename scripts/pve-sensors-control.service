@@ -1,0 +1,42 @@
+[Unit]
+Description=PVE Sensors Sidecar updates from Home Assistant (HTTPS)
+After=network-online.target
+Wants=network-online.target
+
+# Not enabled by default. Runs without root rights and cannot install anything:
+# it only creates the request file watched by pve-sensors-update.path.
+[Service]
+Type=simple
+User=pve-sensors-control
+Group=pve-sensors-control
+ExecStart=/usr/bin/python3 /usr/local/sbin/pve-sensors-control
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=pve-sensors-update
+RuntimeDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

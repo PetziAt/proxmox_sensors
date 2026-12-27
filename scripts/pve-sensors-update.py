@@ -3,8 +3,9 @@
 
 Installed as /usr/local/sbin/pve-sensors-update and run by
 pve-sensors-update.service: daily through pve-sensors-update.timer if
-AUTO_UPDATE is enabled, and at boot through pve-sensors-update-recover.service
-if an update was interrupted.
+AUTO_UPDATE is enabled, and through pve-sensors-update.path if Home Assistant
+requested an update. pve-sensors-update-recover.service runs it at boot if an
+update was interrupted.
 
 Only installs the stable release described by the official manifest. The manifest
 must carry a valid Ed25519 signature of the release key installed on this node;
@@ -30,6 +31,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -56,6 +59,10 @@ RETRIES_PATH = os.path.join(STATE_DIR, "retries")
 SERVICE = "pve-sensors.service"
 # Optional HTTPS service for updates requested by Home Assistant.
 CONTROL_SERVICE = "pve-sensors-control.service"
+CONTROL_CONFIG_PATH = "/etc/proxmox-sensors-control/control.json"
+CONTROL_CA_PATH = "/etc/proxmox-sensors-control/ca.pem"
+# Created by the control service for an authenticated request.
+REQUEST_PATH = "/run/pve-sensors-update/request"
 # Result of the last run, readable by the control service. Contains no secrets.
 STATUS_PATH = "/run/pve-sensors-update-status.json"
 # Shared with install-sidecar.sh so installer and updater never overlap.
@@ -80,6 +87,9 @@ LOOPBACK_HEALTH_PATH = "/health?compat=1"
 
 HEALTH_URL = "http://127.0.0.1:9000" + LOOPBACK_HEALTH_PATH
 START_TIMEOUT_SECONDS = 30
+CONTROL_TIMEOUT_SECONDS = 10
+# An update requested in Home Assistant waits for a running installer.
+REQUEST_LOCK_SECONDS = 300
 STABILITY_SECONDS = 15
 MANIFEST_MAX_BYTES = 8192
 HEALTH_MAX_BYTES = 4096
@@ -664,8 +674,30 @@ def service_active(service=None):
     return systemctl("is-active", "--quiet", service or SERVICE).returncode == 0
 
 
+def control_answers():
+    """One request to the control service through its TLS certificate. Loopback is
+    not in its allowlist, so 403 is the expected answer."""
+    try:
+        config = json.loads(read_file(CONTROL_CONFIG_PATH))
+        context = ssl.create_default_context(cafile=CONTROL_CA_PATH)
+        with socket.create_connection(("127.0.0.1", config["port"]), timeout=3) as raw:
+            with context.wrap_socket(raw, server_hostname=config["node_ip"]) as connection:
+                connection.sendall(b"GET /info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                status = connection.recv(64).split(b"\r\n", 1)[0].split(b" ")
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return len(status) > 1 and status[1] in (b"200", b"403")
+
+
 def control_ready():
-    return service_active(CONTROL_SERVICE)
+    if not service_active(CONTROL_SERVICE):
+        return False
+    deadline = time.monotonic() + CONTROL_TIMEOUT_SECONDS
+    while not control_answers():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+    return True
 
 
 def service_restarts():
@@ -983,6 +1015,32 @@ def open_lock():
     return os.fdopen(fd, "w")
 
 
+def take_lock(lock_file, wait_seconds):
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+
+def consume_request():
+    """True if Home Assistant requested this run. Removed first, otherwise the
+    path unit would start the updater again and again."""
+    try:
+        os.unlink(REQUEST_PATH)
+    except FileNotFoundError:
+        return False
+    except OSError as err:
+        log(f"Ignoring update request, cannot remove {REQUEST_PATH}: {err}")
+        return False
+    log("Update requested by Home Assistant")
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     group = parser.add_mutually_exclusive_group()
@@ -1003,16 +1061,19 @@ def main(argv=None):
         log("pve-sensors-update must be run as root")
         return EXIT_FAILED
 
+    # An explicit click counts like --force: it works without AUTO_UPDATE and may
+    # retry a release that failed before.
+    requested = not args.check and not args.resume and consume_request()
     with open_lock() as lock_file:
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not take_lock(lock_file, REQUEST_LOCK_SECONDS if requested else 0):
             log("Another pve-sensors-update or installer run is in progress, retrying next run")
+            if requested:
+                write_status("failed", reason="another update or installer run is in progress")
             return EXIT_RETRY
         try:
             if not args.check:
                 remove_stale_temp_files()
-            result = run(force=args.force, check_only=args.check, resume_only=args.resume)
+            result = run(force=args.force or requested, check_only=args.check, resume_only=args.resume)
         except SourceUnavailable as err:
             if args.check:
                 log(f"Release source unavailable: {err}")
