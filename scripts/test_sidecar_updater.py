@@ -24,7 +24,13 @@ UPDATER = Path(__file__).resolve().parent / "pve-sensors-update.py"
 COMMIT = "a" * 40
 API = "pve-sensors-api.py"
 UPDATER_NAME = "pve-sensors-update.py"
-URL = f"https://raw.githubusercontent.com/Javisen/proxmox_sensors/{COMMIT}/scripts/{API}"
+TIMER = "pve-sensors-update.timer"
+CONTROL = "pve-sensors-control.py"
+BASE_URL = f"https://raw.githubusercontent.com/Javisen/proxmox_sensors/{COMMIT}/scripts/"
+# Files of the installed package besides the API. CONTROL is new in the release.
+OLD_FILES = {UPDATER_NAME: b"print('updater 1')\n", TIMER: b"[Timer]\nOnCalendar=daily\n"}
+NEW_FILES = {UPDATER_NAME: b"print('updater 2')\n", TIMER: b"[Timer]\nOnCalendar=weekly\n",
+             CONTROL: b"print('control 2')\n"}
 
 
 def sha256(data):
@@ -77,6 +83,9 @@ class FakeClock:
     def monotonic(self):
         return self.now
 
+    def time(self):
+        return 1_800_000_000 + self.now
+
     def sleep(self, seconds):
         self.now += seconds
         self.on_sleep(seconds)
@@ -95,11 +104,15 @@ class UpdaterTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         bin_dir = os.path.join(self.tmp, "bin")
         state = os.path.join(self.tmp, "state")
-        os.makedirs(bin_dir)
         u = self.upd
+        u.SBIN_DIR = os.path.join(self.tmp, "sbin")
+        u.UNIT_DIR = os.path.join(self.tmp, "units")
+        for directory in (bin_dir, u.SBIN_DIR, u.UNIT_DIR):
+            os.makedirs(directory)
         u.SIDECAR_PATH = os.path.join(bin_dir, "pve-sensors-api.py")
         u.STATE_DIR = state
-        u.BACKUP_PATH = os.path.join(state, "pve-sensors-api.py.bak")
+        u.BACKUP_DIR = os.path.join(state, "backup")
+        u.STATUS_PATH = os.path.join(self.tmp, "status.json")
         u.PENDING_PATH = os.path.join(state, "pending")
         u.REJECTED_PATH = os.path.join(state, "rejected")
         u.RETRIES_PATH = os.path.join(state, "retries")
@@ -108,13 +121,17 @@ class UpdaterTest(unittest.TestCase):
         u.LOCK_PATH = os.path.join(self.tmp, "lock")
         self.write_conf("ALLOWED_IPS=10.0.0.1\nAUTO_UPDATE=true\n")
         self.put(sidecar("1.2.0"))
+        for name, data in OLD_FILES.items():
+            Path(u.target_path(name)).write_bytes(data)
 
         self.new = sidecar("1.3.0")
+        self.extra = dict(NEW_FILES)  # what the server delivers besides the API
         self.manifest = {
             "schema_version": 2,
             "version": "1.3.0",
             "revision": COMMIT,
-            "files": {API: sha256(self.new), UPDATER_NAME: "b" * 64},
+            "files": {API: sha256(self.new),
+                      **{name: sha256(data) for name, data in self.extra.items()}},
         }
         self.signature = None  # bytes served instead of a valid signature
         self.unreachable = False
@@ -125,10 +142,16 @@ class UpdaterTest(unittest.TestCase):
         self.restarts = 0
         self.restart_calls = 0
         self.crash_pending = False
+        self.control_active = False
+        self.control_breaks = False  # control service does not start with 1.3.0
+        self.systemctl_calls = []
+        self.fetched = []
 
+        u.systemctl = self.fake_systemctl
         u.fetch = self.fake_fetch
         u.restart_service = self.fake_restart
-        u.service_active = lambda: self.active
+        u.service_active = lambda service=None: (
+            self.control_active if service == u.CONTROL_SERVICE else self.active)
         u.service_restarts = lambda: self.restarts
         u.running_version = lambda: self.reported
         u.time = FakeClock(self.on_sleep)
@@ -154,8 +177,39 @@ class UpdaterTest(unittest.TestCase):
             if self.signature is not None:
                 return self.signature
             return self.key.sign(json.dumps(self.manifest).encode())
-        self.assertEqual(url, URL)
-        return self.new
+        self.assertTrue(url.startswith(BASE_URL), url)
+        name = url[len(BASE_URL):]
+        self.fetched.append(name)
+        return self.new if name == API else self.extra[name]
+
+    def fake_systemctl(self, *args, timeout=None):
+        self.systemctl_calls.append(args)
+        if args == ("restart", self.upd.CONTROL_SERVICE):
+            broken = self.control_breaks and self.content() == self.new
+            self.control_active = not broken
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def package(self):
+        """{name: content or None} of every package file on the node."""
+        result = {}
+        for name in (API, *NEW_FILES):
+            path = Path(self.upd.target_path(name))
+            result[name] = path.read_bytes() if path.exists() else None
+        return result
+
+    def keep_updater(self):
+        """The release contains the installed updater unchanged."""
+        self.extra[UPDATER_NAME] = OLD_FILES[UPDATER_NAME]
+        self.manifest["files"][UPDATER_NAME] = sha256(OLD_FILES[UPDATER_NAME])
+
+    def old_package(self):
+        return {API: sidecar("1.2.0"), CONTROL: None, **OLD_FILES}
+
+    def new_package(self):
+        return {API: self.new, **self.extra}
+
+    def status(self):
+        return json.loads(Path(self.upd.STATUS_PATH).read_text())
 
     def fake_restart(self):
         self.restart_calls += 1
@@ -179,11 +233,12 @@ class UpdaterTest(unittest.TestCase):
             self.restarts += 1  # Restart=always brought it back after a crash
 
     def assert_unchanged(self):
-        self.assertEqual(self.content(), sidecar("1.2.0"))
+        self.assertEqual(self.package(), self.old_package())
         self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
 
     def no_temp_files(self):
-        for directory in (os.path.dirname(self.upd.SIDECAR_PATH), self.upd.STATE_DIR):
+        for directory in (os.path.dirname(self.upd.SIDECAR_PATH), self.upd.SBIN_DIR,
+                          self.upd.UNIT_DIR, self.upd.STATE_DIR, self.upd.BACKUP_DIR, self.tmp):
             if os.path.isdir(directory):
                 leftovers = [n for n in os.listdir(directory) if n.startswith(self.upd.TEMP_PREFIX)]
                 self.assertEqual(leftovers, [])
@@ -250,7 +305,7 @@ class UpdaterTest(unittest.TestCase):
 
     def test_downloads_only_from_signed_official_commit(self):
         self.assertEqual(self.upd.file_url(self.upd.parse_manifest(
-            json.dumps(self.manifest).encode()), API), URL)
+            json.dumps(self.manifest).encode()), API), BASE_URL + API)
 
     def test_invalid_signature_rejected(self):
         other = ReleaseKey(self.key_dir, "other")
@@ -306,7 +361,7 @@ class UpdaterTest(unittest.TestCase):
             {"schema_version": 1}, {"schema_version": "2"}, {"version": "v1"},
             {"version": "1.3.0-rc1"}, {"version": "1.3.0\n"}, {"revision": "main"},
             {"revision": COMMIT[:39]}, {"files": None}, {"files": {}}, {"command": "id"},
-            {"files": {API: files[API]}}, {"files": {UPDATER_NAME: "b" * 64}},
+            {"files": {API: files[API]}}, {"files": {UPDATER_NAME: files[UPDATER_NAME]}},
             {"files": {**files, API: "x"}}, {"files": {**files, API: None}},
             {"files": {**files, "../../../etc/cron.d/x": "b" * 64}},
             {"files": {**files, "pve-sensors.service": "b" * 64}},
@@ -328,8 +383,8 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.upd.run(), 0)
         self.assertEqual(self.content(), self.new)
         self.assertEqual(os.stat(self.upd.SIDECAR_PATH).st_mode & 0o777, 0o755)
-        self.assertEqual(Path(self.upd.BACKUP_PATH).read_bytes(), sidecar("1.2.0"))
-        self.assertEqual(os.stat(self.upd.BACKUP_PATH).st_mode & 0o777, 0o600)
+        self.assertEqual(Path(self.upd.BACKUP_DIR, API).read_bytes(), sidecar("1.2.0"))
+        self.assertEqual(os.stat(os.path.join(self.upd.BACKUP_DIR, API)).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(self.upd.STATE_DIR).st_mode & 0o777, 0o700)
         self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
         self.no_temp_files()
@@ -388,6 +443,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.content(), self.new)
 
     def test_interrupted_update_verified_on_next_run(self):
+        self.keep_updater()
         self.interrupt_after_replace()
         self.reported = None  # service not restarted yet
         self.assertEqual(self.upd.run(), 0)
@@ -395,6 +451,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
 
     def test_interrupted_broken_update_rolled_back_on_next_run(self):
+        self.keep_updater()
         self.interrupt_after_replace()
         self.behaviour["1.3.0"] = "dead"
         self.active = False
@@ -416,7 +473,8 @@ class UpdaterTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
         self.assertEqual(self.upd.run(), 0)
         self.assert_unchanged()
-        self.assertEqual(self.restart_calls, 0)  # old version was healthy, no restart
+        self.assertEqual(self.upd.run(), 0)  # not rejected, installed by the next run
+        self.assertEqual(self.package(), self.new_package())
 
     def test_pending_with_externally_replaced_sidecar(self):
         self.interrupt_after_replace()
@@ -472,7 +530,7 @@ class UpdaterTest(unittest.TestCase):
         self.manifest["files"][API] = sha256(self.new)
         self.assertEqual(self.upd.run(), 0)
         self.assertEqual(self.content(), self.new)
-        self.assertFalse(self.upd.is_rejected(self.manifest["files"][API]))
+        self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
 
     def test_force_retries_rejected_release(self):
         self.behaviour["1.3.0"] = "dead"
@@ -643,6 +701,7 @@ class UpdaterTest(unittest.TestCase):
 
     def test_resumed_forced_retry_clears_its_rejection(self):
         # N1
+        self.keep_updater()
         self.behaviour["1.3.0"] = "dead"
         self.assertEqual(self.upd.run(), 1)
         self.behaviour["1.3.0"] = "ok"
@@ -656,14 +715,297 @@ class UpdaterTest(unittest.TestCase):
             self.upd.run(force=True)
         self.upd.restart_service = original
         self.assertEqual(self.upd.run(), 0)
-        self.assertFalse(self.upd.is_rejected(self.manifest["files"][API]))
+        self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    # --- whole package --------------------------------------------------------
+
+    def test_success_installs_every_file(self):
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
+        modes = {name: os.stat(self.upd.target_path(name)).st_mode & 0o777
+                 for name in (CONTROL, TIMER)}
+        self.assertEqual(modes[CONTROL], 0o755)
+        self.assertIn(("daemon-reload",), self.systemctl_calls)
+        self.assertIn(("try-restart", TIMER), self.systemctl_calls)
+        self.assertEqual(self.status()["state"], "installed")
+        self.assertEqual(self.status()["version"], "1.3.0")
+
+    def test_rollback_restores_every_file_and_removes_new_ones(self):
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.run_main(), 1)
+        self.assert_unchanged()
+        self.no_temp_files()
+        self.assertEqual(self.status()["state"], "rolled_back")
+        self.assertEqual(self.status()["version"], "1.2.0")
+
+    def test_current_only_if_every_file_matches(self):
+        # maintainer draft: comparing only the API version reported "current"
+        self.assertEqual(self.upd.run(), 0)
+        for name in (UPDATER_NAME, TIMER, CONTROL):
+            path = Path(self.upd.target_path(name))
+            for damage in (lambda: path.write_bytes(b"print('stale')\n"), path.unlink):
+                damage()
+                self.fetched.clear()
+                self.assertEqual(self.upd.run(), 0)
+                self.assertEqual(self.package(), self.new_package())
+                self.assertEqual(self.fetched, [name])
+        self.fetched.clear()
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.fetched, [])
+        self.assertEqual(self.status()["state"], "current")
+
+    def test_newer_sidecar_keeps_its_other_files(self):
+        self.put(sidecar("1.4.0"))
+        before = self.package()
+        self.assertEqual(self.upd.run(force=True), 0)
+        self.assertEqual(self.package(), before)
+
+    def test_tampered_extra_file_changes_nothing(self):
+        for name in NEW_FILES:
+            self.extra = dict(NEW_FILES)
+            self.extra[name] += b"# tampered\n"
+            with self.assertRaisesRegex(self.upd.UpdateError, "SHA-256"):
+                self.upd.run()
+            self.assert_unchanged()
+        self.assertEqual(self.restart_calls, 0)
+
+    def offer_file(self, name, data):
+        self.extra[name] = data
+        self.manifest["files"][name] = sha256(data)
+
+    def test_unusable_python_files_refused(self):
+        self.offer_file(CONTROL, b"def broken(:\n")
+        with self.assertRaisesRegex(self.upd.UpdateError, "not valid Python"):
+            self.upd.run()
+        self.offer_file(CONTROL, NEW_FILES[CONTROL])
+        self.offer_file(UPDATER_NAME, b"import module_that_does_not_exist\n")
+        with self.assertRaisesRegex(self.upd.UpdateError, "does not start"):
+            self.upd.run()
+        self.assert_unchanged()
+        self.no_temp_files()
+
+    def test_symlinked_target_is_not_replaced(self):
+        path = Path(self.upd.target_path(TIMER))
+        real = Path(self.tmp, "elsewhere")
+        path.rename(real)
+        path.symlink_to(real)
+        with self.assertRaisesRegex(self.upd.UpdateError, "regular file"):
+            self.upd.run()
+        self.assertTrue(path.is_symlink())
+
+    def test_updater_is_replaced_last_after_verification(self):
+        seen = []
+        original = self.upd.verify_service
+
+        def verify(expected, check_health):
+            seen.append((expected, Path(self.upd.target_path(UPDATER_NAME)).read_bytes(),
+                         Path(self.upd.target_path(TIMER)).read_bytes()))
+            return original(expected, check_health)
+
+        self.upd.verify_service = verify
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(seen, [("1.3.0", OLD_FILES[UPDATER_NAME], NEW_FILES[TIMER])])
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_write_error_rolls_back_without_rejecting(self):
+        original = self.upd.atomic_write
+        for failing in (*NEW_FILES, API):
+            target = self.upd.target_path(failing)
+            failures = [1]
+
+            def disk_full(path, data, mode, owner=None):
+                if path == target and failures:
+                    failures.pop()
+                    raise OSError(28, "No space left on device")
+                return original(path, data, mode, owner)
+
+            self.upd.atomic_write = disk_full
+            self.assertEqual(self.upd.run(), 1, failing)
+            self.assert_unchanged()
+            self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+        self.upd.atomic_write = original
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_failed_daemon_reload_still_restarts_during_rollback(self):
+        original = self.fake_systemctl
+
+        def no_reload(*args, timeout=None):
+            if args == ("daemon-reload",):
+                return subprocess.CompletedProcess(args, 1, "", "failed")
+            return original(*args, timeout=timeout)
+
+        self.upd.systemctl = no_reload
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+        self.assertEqual(self.reported, "1.2.0")
+
+    def test_damaged_backup_is_never_restored(self):
+        def damage(expected, check_health):
+            Path(self.upd.BACKUP_DIR, TIMER).write_bytes(b"damaged")
+            return False
+
+        self.upd.verify_service = damage
+        self.assertEqual(self.upd.run(), 2)
+        self.assertNotEqual(self.package()[TIMER], b"damaged")
+        self.assertEqual(self.status()["state"], "rollback_failed")
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+
+    def test_control_service_must_survive_the_update(self):
+        self.control_active = True
+        self.control_breaks = True
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+        self.assertTrue(self.control_active)
+
+    def test_inactive_control_service_is_not_started(self):
+        self.assertEqual(self.upd.run(), 0)
+        self.assertNotIn(("restart", self.upd.CONTROL_SERVICE), self.systemctl_calls)
+
+    # Kill the updater at every single step, then let it run again.
+
+    def killable(self, kill_at):
+        """Count every write, delete and systemctl call; die before number KILL_AT."""
+        steps = []
+
+        def step(function):
+            def wrapper(*args, **kwargs):
+                steps.append(1)
+                if len(steps) == kill_at:
+                    raise KeyboardInterrupt
+                return function(*args, **kwargs)
+            return wrapper
+
+        names = ("atomic_write", "_remove", "systemctl", "restart_service", "verify_service")
+        originals = {name: getattr(self.upd, name) for name in names}
+        for name, function in originals.items():
+            setattr(self.upd, name, step(function))
+        return steps, lambda: [setattr(self.upd, n, f) for n, f in originals.items()]
+
+    def fresh_node(self, release_behaviour):
+        self.setUp()
+        self.control_active = True
+        self.behaviour["1.3.0"] = release_behaviour
+
+    def run_until_killed(self, kill_at):
+        steps, restore = self.killable(kill_at)
+        try:
+            self.upd.run()
+            return False
+        except KeyboardInterrupt:
+            return True
+        finally:
+            restore()
+
+    def check_consistent(self, message):
+        """Never a mixture of both releases, and the matching version runs."""
+        package = self.package()
+        self.assertIn(package, (self.old_package(), self.new_package()), message)
+        expected = "1.2.0" if package == self.old_package() else "1.3.0"
+        self.assertEqual((self.active, self.reported), (True, expected), message)
+        self.assertTrue(self.control_active, message)
+        self.assertFalse(os.path.exists(self.upd.PENDING_PATH), message)
+
+    def test_killed_at_every_step_of_a_good_update(self):
+        kill_at = 0
+        while True:
+            kill_at += 1
+            self.fresh_node("ok")
+            if not self.run_until_killed(kill_at):
+                break
+            self.assertEqual(self.upd.run(resume_only=True), 0, kill_at)
+            self.check_consistent(kill_at)
+            self.assertEqual(self.upd.run(), 0, kill_at)
+            self.assertEqual(self.package(), self.new_package(), kill_at)
+            self.check_consistent(kill_at)
+        self.assertGreater(kill_at, 15)
+
+    def test_killed_at_every_step_of_a_broken_update(self):
+        kill_at = 0
+        while True:
+            kill_at += 1
+            self.fresh_node("dead")
+            if not self.run_until_killed(kill_at):
+                break
+            self.assertIn(self.upd.run(resume_only=True), (0, 1), kill_at)
+            self.check_consistent(kill_at)
+            self.assertEqual(self.upd.run(), 1, kill_at)
+            self.assertEqual(self.package(), self.old_package(), kill_at)
+            self.check_consistent(kill_at)
+        self.assertGreater(kill_at, 25)
+
+    def test_killed_again_while_recovering(self):
+        first = 8  # some files replaced, see the assertion
+        for second in range(1, 40):
+            self.fresh_node("ok")
+            self.assertTrue(self.run_until_killed(first))
+            self.assertNotIn(self.package(), (self.old_package(), self.new_package()))
+            killed = self.run_until_killed(second)
+            self.assertEqual(self.upd.run(), 0, second)
+            self.assertEqual(self.upd.run(), 0, second)
+            self.check_consistent(second)
+            self.assertEqual(self.package(), self.new_package(), second)
+            if not killed:
+                return
+        self.fail("recovery never completed")
+
+    def test_forced_run_installs_after_undoing(self):
+        self.assertTrue(self.run_until_killed(8))
+        self.assertEqual(self.upd.run(force=True), 0)
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_resume_without_interruption_does_nothing(self):
+        self.assertEqual(self.run_main("--resume"), 0)
+        self.assert_unchanged()
+        self.assertEqual(self.fetched, [])
+
+    def test_unknown_journal_is_not_touched(self):
+        os.makedirs(self.upd.STATE_DIR)
+        entry = {"name": API, "path": self.upd.SIDECAR_PATH, "old": None, "new": "0" * 64,
+                 "mode": 0o755, "owner": [0, 0]}
+        journal = {"journal": 1, "target": "1.3.0", "id": "x", "files": [entry]}
+        for change in ({"journal": 2}, {"id": None}, {"files": {}}, {"files": [{}]},
+                       {"files": [{**entry, "mode": "0755"}]}):
+            Path(self.upd.PENDING_PATH).write_text(json.dumps({**journal, **change}))
+            self.assertEqual(self.run_main(), 1, change)
+            self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+        self.assertEqual(self.package(), self.old_package())
+
+    # --- published status -------------------------------------------------------
+
+    def test_status_reports_failures(self):
+        self.unreachable = True
+        self.run_main()
+        self.assertEqual(self.status()["state"], "failed")
+        self.unreachable = False
+        self.signature = b"x" * 64
+        self.run_main()
+        self.assertEqual(self.status()["state"], "failed")
+        self.assertIn("signature", self.status()["reason"])
+        self.signature = None
+        self.behaviour["1.3.0"] = "dead"
+        self.run_main()
+        self.run_main()
+        self.assertEqual(self.status()["state"], "rejected")
+        self.assertEqual(os.stat(self.upd.STATUS_PATH).st_mode & 0o777, 0o644)
+
+    def test_status_untouched_by_check_and_disabled_runs(self):
+        self.run_main("--check")
+        self.write_conf("AUTO_UPDATE=false\n")
+        self.run_main()
+        self.assertFalse(os.path.exists(self.upd.STATUS_PATH))
+
+    def test_unwritable_status_does_not_stop_the_update(self):
+        self.upd.STATUS_PATH = os.path.join(self.tmp, "missing", "status.json")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.package(), self.new_package())
 
     def test_restrictive_permissions_preserved(self):
         # S7
         self.put(sidecar("1.2.0"), mode=0o700)
         self.assertEqual(self.upd.run(), 0)
         self.assertEqual(os.stat(self.upd.SIDECAR_PATH).st_mode & 0o777, 0o700)
-        self.assertEqual(os.stat(self.upd.BACKUP_PATH).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.join(self.upd.BACKUP_DIR, API)).st_mode & 0o777, 0o600)
 
     def test_restrictive_permissions_preserved_on_rollback(self):
         self.put(sidecar("1.2.0"), mode=0o750)
@@ -674,7 +1016,7 @@ class UpdaterTest(unittest.TestCase):
     def test_state_files_private(self):
         self.behaviour["1.3.0"] = "dead"
         self.upd.run()
-        for path in (self.upd.REJECTED_PATH, self.upd.BACKUP_PATH):
+        for path in (self.upd.REJECTED_PATH, os.path.join(self.upd.BACKUP_DIR, API)):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600, path)
         self.assertEqual(os.stat(self.upd.STATE_DIR).st_mode & 0o777, 0o700)
 
@@ -745,7 +1087,7 @@ class UpdaterTest(unittest.TestCase):
     def test_broken_marker_explains_what_to_do(self):
         os.makedirs(self.upd.STATE_DIR, exist_ok=True)
         Path(self.upd.PENDING_PATH).write_text("{not json")
-        with self.assertRaisesRegex(self.upd.UpdateError, "then delete"):
+        with self.assertRaisesRegex(self.upd.UpdateError, "delete .*installer again"):
             self.upd.run()
 
     def test_check_only_leaves_pending_alone(self):
