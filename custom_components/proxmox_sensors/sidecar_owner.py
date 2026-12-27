@@ -1,6 +1,7 @@
 """Move a paired Sidecar updater into its explicitly selected PVE entry."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -10,6 +11,8 @@ from .logic.physical_registry import device_has_children
 from .logic.sidecar_control import decode_secret
 from .sidecar_control import device_for_entry_identifier, sidecar_node_device
 
+
+_LOGGER = logging.getLogger(__name__)
 
 CONTROL_KEY = "sidecar_control"
 
@@ -105,29 +108,34 @@ def plan_legacy_owner_migration(hass, pve_entry, legacy_entry):
     )
 
 
-async def _async_remove_entry(hass, entry_id):
-    """Remove an entry completely, even if the caller is cancelled meanwhile.
-
-    Home Assistant would otherwise stop between removing the entry and saving that.
-    """
-    removal = asyncio.ensure_future(hass.config_entries.async_remove(entry_id))
+async def _async_complete(coroutine):
+    """Run COROUTINE to its end, even if the caller is cancelled meanwhile."""
+    task = asyncio.ensure_future(coroutine)
     try:
-        await asyncio.shield(removal)
+        await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.wait([removal])
+        await asyncio.wait([task])
         raise
+
+
+async def _async_reload_entries(hass, entry_ids):
+    for entry_id in entry_ids:
+        try:
+            await hass.config_entries.async_reload(entry_id)
+        except Exception:  # the other entry has to come back all the same
+            _LOGGER.exception("Could not reload config entry %s", entry_id)
 
 
 async def async_migrate_legacy_owner(hass, plan):
     """Keep the old entry until the PVE update entity loads successfully."""
     pve, old = plan.pve_entry, plan.legacy_entry
     original = dict(pve.data)
-    if not await hass.config_entries.async_unload(old.entry_id):
-        raise ValueError("Could not unload old Sidecar update entry")
     entities = er.async_get(hass)
     moved = False
     handoffs = hass.data.setdefault(DOMAIN, {}).setdefault("_sidecar_owner_handoff", {})
     try:
+        if not await hass.config_entries.async_unload(old.entry_id):
+            raise ValueError("Could not unload old Sidecar update entry")
         if plan_legacy_owner_migration(hass, pve, old) != plan:
             raise ValueError("Sidecar Registry changed during migration")
         handoffs[plan.control["id"]] = (old.entry_id, pve.entry_id)
@@ -150,20 +158,23 @@ async def async_migrate_legacy_owner(hass, plan):
                 raise ValueError("PVE update entity Registry was not preserved")
             if row.disabled_by is None and hass.states.get(plan.entity_id) is None:
                 raise ValueError("PVE update entity did not load")
-        await _async_remove_entry(hass, old.entry_id)
+        # Home Assistant would otherwise stop between removing and saving.
+        await _async_complete(hass.config_entries.async_remove(old.entry_id))
     except BaseException:  # also a cancelled options flow must not leave two owners
         if hass.config_entries.async_get_entry(old.entry_id) is None:
             raise  # the old entry is gone, the PVE entry is the only owner
-        await hass.config_entries.async_unload(pve.entry_id)
+        # First everything that is stored and cannot be interrupted, then the reloads.
+        reload = [old.entry_id]
         if moved:
             entities.async_update_entity(
                 plan.entity_id,
                 config_entry_id=old.entry_id,
                 device_id=plan.old_device_id,
             )
-        hass.config_entries.async_update_entry(pve, data=original)
-        await hass.config_entries.async_reload(pve.entry_id)
-        await hass.config_entries.async_reload(old.entry_id)
+        if pve.data != original:
+            hass.config_entries.async_update_entry(pve, data=original)
+            reload.insert(0, pve.entry_id)
+        await _async_complete(_async_reload_entries(hass, reload))
         raise
     finally:
         handoffs.pop(plan.control["id"], None)

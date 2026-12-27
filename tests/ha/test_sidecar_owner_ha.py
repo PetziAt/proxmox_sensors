@@ -145,6 +145,69 @@ async def test_cancelled_migration_leaves_one_owner(boundary):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second", [RuntimeError, asyncio.CancelledError])
+async def test_second_failure_while_undoing_still_restores_the_old_owner(second):
+    hass, pve, legacy, row, _entities, patches = _migration_case()
+    original = dict(pve.data)
+    reloaded = []
+
+    async def reload(entry_id):
+        reloaded.append(entry_id)
+        if entry_id == pve.entry_id:
+            raise second
+        return True
+
+    hass.config_entries.async_reload = reload
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        with pytest.raises(second):
+            await async_migrate_legacy_owner(hass, plan)
+    assert pve.data == original
+    assert row.config_entry_id == legacy.entry_id and row.device_id == "old-device"
+    if second is RuntimeError:
+        assert reloaded == [pve.entry_id, pve.entry_id, legacy.entry_id]
+
+
+@pytest.mark.asyncio
+async def test_flow_cancelled_again_while_undoing_reloads_both_entries():
+    hass, pve, legacy, row, _entities, patches = _migration_case()
+    original = dict(pve.data)
+    reloaded, undoing = [], asyncio.Event()
+
+    async def reload(entry_id):
+        if not reloaded:
+            reloaded.append("failed")
+            raise ValueError("first")
+        undoing.set()
+        await asyncio.sleep(0.02)
+        reloaded.append(entry_id)
+        return True
+
+    hass.config_entries.async_reload = reload
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        task = asyncio.create_task(async_migrate_legacy_owner(hass, plan))
+        await undoing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert reloaded == ["failed", pve.entry_id, legacy.entry_id]
+    assert pve.data == original and row.config_entry_id == legacy.entry_id
+
+
+@pytest.mark.asyncio
+async def test_cancelled_first_step_loads_the_old_entry_again():
+    hass, pve, legacy, _row, _entities, patches = _migration_case()
+    hass.config_entries.async_unload = AsyncMock(side_effect=asyncio.CancelledError)
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        plan = plan_legacy_owner_migration(hass, pve, legacy)
+        with pytest.raises(asyncio.CancelledError):
+            await async_migrate_legacy_owner(hass, plan)
+    hass.config_entries.async_reload.assert_awaited_once_with(legacy.entry_id)
+    hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("removed", [False, True])
 async def test_removal_that_fails_or_is_cancelled_inside_leaves_one_owner(removed):
     hass, pve, legacy, row, entities, patches = _migration_case()

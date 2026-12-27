@@ -6,6 +6,7 @@ from aiohttp import ClientError
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers import selector
@@ -337,7 +338,7 @@ class ProxmoxOptionsFlow(config_entries.OptionsFlow):
                 try:
                     plan = plan_legacy_owner_migration(self.hass, self.config_entry, sidecar_entry)
                     await async_migrate_legacy_owner(self.hass, plan)
-                except ValueError:
+                except (ValueError, HomeAssistantError):
                     errors["base"] = "sidecar_registry_conflict"
                 else:
                     return self._finish_without_changes()

@@ -1,12 +1,14 @@
 """One native update entity for each explicitly enrolled physical Sidecar."""
 
 import asyncio
+from datetime import timedelta
 import logging
 import time
 
 from aiohttp import ClientError, ClientResponseError
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_time_interval
 from .const import DOMAIN
 from .sidecar_control import SidecarControlClient, request_number, sidecar_node_device
 from .sidecar_owner import CONTROL_KEY, control_identity_owner
@@ -15,6 +17,8 @@ from .sidecar_releases import SidecarReleaseFeed
 _LOGGER = logging.getLogger(__name__)
 
 POLL_SECONDS = 5
+# Home Assistant itself asks only every 15 minutes.
+BUSY_POLL_INTERVAL = timedelta(seconds=30)
 # The node may first wait 5 minutes for another updater run, then download,
 # restart and check the Sidecar, and undo everything if that check fails.
 INSTALL_TIMEOUT_SECONDS = 15 * 60
@@ -128,6 +132,13 @@ class SidecarControlUpdate(UpdateEntity):
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
         self.async_on_remove(self.feed.subscribe(self.async_write_ha_state))
+        self.async_on_remove(async_track_time_interval(
+            self.hass, self._async_follow_node, BUSY_POLL_INTERVAL))
+
+    async def _async_follow_node(self, _now):
+        """Show the end of an update that this entity did not start."""
+        if self._node_busy and not self._installing:
+            await self.async_update_ha_state(True)
 
     async def _async_read_status(self):
         status = await self.client.async_status()
