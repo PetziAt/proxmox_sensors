@@ -32,7 +32,7 @@ from homeassistant.helpers import frame
 from homeassistant.setup import async_setup_component
 
 import custom_components.proxmox_sensors as integration
-from custom_components.proxmox_sensors import sidecar_control, update
+from custom_components.proxmox_sensors import options_flow, sidecar_control, update
 from custom_components.proxmox_sensors.const import DOMAIN
 from custom_components.proxmox_sensors.logic.pve_local_identity import (
     node_device_identifier, pve_local_identity_context,
@@ -409,6 +409,10 @@ async def test_end_of_an_update_started_elsewhere_is_shown_soon(hass, node):
         await pair(hass, entry, node)
         entity = update_entity(hass, node)
         assert hass.states.get(entity.entity_id).attributes["in_progress"] is True
+        node.stop()  # the update restarts the control service
+        await asyncio.sleep(0.2)
+        assert hass.states.get(entity.entity_id).state == "unavailable"
+        node.start()
         hass.versions.installed = "1.3.0"
         node.status("installed", version="1.3.0")
         for _ in range(100):
@@ -420,6 +424,52 @@ async def test_end_of_an_update_started_elsewhere_is_shown_soon(hass, node):
     with patch.object(entity.client, "async_status") as status:  # and then it is quiet again
         await asyncio.sleep(0.2)
     status.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_that_never_ends_is_not_followed_forever(hass, node):
+    entry = await add_entry(hass)
+    node.status("installing")
+    with patch.object(update, "BUSY_POLL_INTERVAL", timedelta(seconds=0.05)):
+        await pair(hass, entry, node)
+        entity = update_entity(hass, node)
+        assert entity.in_progress is True
+        # The time is up since the last look, and the node still says "installing".
+        node.status("installing", age=update.INSTALL_TIMEOUT_SECONDS + 5)
+        entity._follow_until = time.monotonic() - 1
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if not entity.in_progress:
+                break
+        assert hass.states.get(entity.entity_id).attributes["in_progress"] is False
+        with patch.object(entity.client, "async_status") as status:
+            await asyncio.sleep(0.2)
+        status.assert_not_called()
+        with patch.object(entity, "async_update_ha_state") as refresh:  # node unreachable
+            entity._follow_until = time.monotonic() - 1
+            await asyncio.sleep(0.2)
+        refresh.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_node_is_not_followed_during_an_own_installation_or_after_unloading(hass, node):
+    entry = await add_entry(hass)
+    node.status("installing")
+    with patch.object(update, "BUSY_POLL_INTERVAL", timedelta(seconds=0.02)):
+        await pair(hass, entry, node)
+        entity = update_entity(hass, node)
+        await entity.async_update()
+        entity._installing = True
+        with patch.object(entity, "async_update_ha_state") as refresh:
+            await asyncio.sleep(0.1)
+            refresh.assert_not_called()
+            entity._installing = False
+            await asyncio.sleep(0.1)
+            refresh.assert_called()
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            refresh.reset_mock()
+            await asyncio.sleep(0.1)
+            refresh.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -562,6 +612,9 @@ async def test_separate_sidecar_entry_moves_into_the_node(hass, node):
     before = update_entity(hass, node).registry_entry
     assert before.config_entry_id == old.entry_id
     assert await menu(hass, entry) == ["settings", "pair_sidecar", "manage_sidecar"]
+    with patch.object(options_flow, "async_migrate_legacy_owner", side_effect=HomeAssistantError):
+        result = await run_step(hass, entry, "manage_sidecar", {"sidecar_entry_id": old.entry_id})
+    assert result["errors"] == {"base": "sidecar_registry_conflict"}
     result = await run_step(hass, entry, "manage_sidecar", {"sidecar_entry_id": old.entry_id})
     assert result["type"] == "create_entry"
     assert entry.data[CONTROL_KEY] == control and dict(entry.options) == OPTIONS
