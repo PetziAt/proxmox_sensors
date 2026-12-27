@@ -1002,6 +1002,120 @@ class UpdaterTest(unittest.TestCase):
         self.assert_unchanged()
         self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
 
+    def test_damaged_rejected_list_does_not_undo_an_update(self):
+        os.makedirs(self.upd.STATE_DIR)
+        for run in ("installer", "recovery"):
+            self.setUp()
+            if run == "recovery":
+                self.keep_updater()
+                finish, self.upd.finish_update = (
+                    self.upd.finish_update, mock.Mock(side_effect=KeyboardInterrupt))
+                with self.assertRaises(KeyboardInterrupt):
+                    self.upd.run()
+                self.upd.finish_update = finish
+            os.makedirs(self.upd.STATE_DIR, exist_ok=True)
+            Path(self.upd.REJECTED_PATH).write_text("{broken")
+            result = self.install_from() if run == "installer" else self.run_main("--resume")
+            self.assertEqual(result, 0, run)
+            self.assertEqual(self.package(), self.new_package(), run)
+            self.assertEqual(self.status()["state"], "installed", run)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+            # Automatic runs stop on it until the installer has replaced the list.
+            self.offer("1.4.0")
+            self.assertEqual(self.run_main(), 0 if run == "installer" else 1)
+
+    def test_forced_retry_succeeds_if_the_rejection_cannot_be_removed(self):
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.upd.run(), 1)
+        self.behaviour["1.3.0"] = "ok"
+        with mock.patch.object(self.upd, "unmark_rejected", side_effect=OSError(5, "I/O error")):
+            self.assertEqual(self.run_main("--force"), 0)
+        self.assertEqual(self.status()["state"], "installed")
+
+    def test_retry_counter_does_not_fail_the_installer(self):
+        with mock.patch.object(self.upd, "reset_retries", side_effect=self.upd.RetryStateError("x")):
+            self.assertEqual(self.install_from(), 0)
+
+    def test_one_file_that_cannot_be_restored_does_not_keep_the_rest_back(self):
+        self.control_active = True
+        self.behaviour["1.3.0"] = "wrong_version"
+        verify = self.upd.verify_service
+
+        def damage(expected, check_health):
+            if expected == "1.3.0":
+                Path(self.upd.BACKUP_DIR, TIMER).write_bytes(b"damaged")
+            return verify(expected, check_health)
+
+        self.upd.verify_service = damage
+        self.assertEqual(self.upd.run(), 2)
+        self.assertEqual(self.reported, "1.2.0")
+        self.assertEqual({**self.package(), TIMER: None}, {**self.old_package(), TIMER: None})
+        self.assertIn(TIMER, self.status()["reason"])
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+        Path(self.upd.BACKUP_DIR, TIMER).write_bytes(OLD_FILES[TIMER])
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+
+    def test_first_installation_that_cannot_be_removed_completely(self):
+        os.unlink(self.upd.SIDECAR_PATH)
+        self.behaviour["1.3.0"] = "dead"
+        with mock.patch.object(self.upd, "_remove", side_effect=OSError(5, "I/O error")):
+            self.assertEqual(self.install_from(), 2)
+        self.assertIn(("stop", self.upd.SERVICE), self.systemctl_calls)
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+
+    def test_older_rejection_without_update_number_is_not_mistaken(self):
+        self.assertTrue(self.run_until_killed(9))
+        pending = self.upd.read_pending()
+        del pending["transaction"]
+        self.upd.write_pending(pending)
+        self.upd.mark_rejected("x", "1.0.0")
+        self.assertEqual(self.upd.run(resume_only=True), 0)
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_good_release_is_not_rejected_if_the_disk_fills_up_at_the_end(self):
+        original, updater = self.upd.atomic_write, self.upd.target_path(UPDATER_NAME)
+        full = []
+
+        def disk_full(path, data, mode, owner=None):
+            if full or path == updater:
+                full.append(path)
+                if path != self.upd.SIDECAR_PATH:
+                    raise OSError(28, "No space left on device")
+            return original(path, data, mode, owner)
+
+        self.upd.atomic_write = disk_full
+        self.assertEqual(self.upd.run(), 2)
+        self.upd.atomic_write = original
+        self.assertEqual(self.upd.run(), 0)  # undone, not rejected
+        self.assert_unchanged()
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
+
+    def test_good_release_is_not_rejected_if_the_note_about_it_fails_first(self):
+        original, failed = self.upd.write_state, []
+
+        def fails_once(path, payload):
+            if payload.get("verifying") is False and not failed:
+                failed.append(1)
+                raise OSError(28, "No space left on device")
+            return original(path, payload)
+
+        self.upd.write_state = fails_once
+        self.behaviour["1.2.0"] = "dead"  # so that the journal is needed once more
+        self.assertEqual(self.upd.run(), 2)
+        self.assertEqual(failed, [1])
+        self.behaviour["1.2.0"] = "ok"
+        self.assertEqual(self.upd.run(), 0)
+        self.assert_unchanged()
+        self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    def test_closed_terminal_does_not_stop_an_update(self):
+        with mock.patch("builtins.print", side_effect=OSError(5, "I/O error")):
+            self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
+
     def test_undoing_a_verified_release_does_not_reject_it(self):
         # The updater is replaced last. If that fails, the release itself was fine.
         original, updater = self.upd.atomic_write, self.upd.target_path(UPDATER_NAME)
