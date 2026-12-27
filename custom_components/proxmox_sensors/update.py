@@ -103,6 +103,7 @@ class SidecarControlUpdate(UpdateEntity):
         self._attr_available = False
         self._status = {}
         self._node_busy = False
+        self._follow_until = 0
         self._installing = False
         self._problem = None
 
@@ -136,8 +137,11 @@ class SidecarControlUpdate(UpdateEntity):
             self.hass, self._async_follow_node, BUSY_POLL_INTERVAL))
 
     async def _async_follow_node(self, _now):
-        """Show the end of an update that this entity did not start."""
-        if self._node_busy and not self._installing:
+        """Show the end of an update that this entity did not start. The update may
+        restart the control service, so a failed request does not end this."""
+        if self._follow_until and not self._installing:
+            if time.monotonic() >= self._follow_until:
+                self._follow_until = 0  # one last look
             await self.async_update_ha_state(True)
 
     async def _async_read_status(self):
@@ -154,6 +158,8 @@ class SidecarControlUpdate(UpdateEntity):
         age = self.client.server_time - self._status["updated_at"]
         self._node_busy = (self._status["status"] in ("checking", "installing")
                            and age < INSTALL_TIMEOUT_SECONDS)
+        self._follow_until = (
+            time.monotonic() + INSTALL_TIMEOUT_SECONDS - age if self._node_busy else 0)
 
     async def async_update(self):
         try:
