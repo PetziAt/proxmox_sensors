@@ -55,7 +55,7 @@ Beide nutzen denselben Updater, `/usr/local/sbin/pve-sensors-update`. Er:
 - aktualisiert das ganze Paket zusammen: Monitoring-API, den Updater selbst, den optionalen HTTPS-Dienst und deren systemd-Units. Fehlende oder veränderte Dateien werden repariert;
 - lässt `sidecar.conf` und `pve-sensors.service` unverändert;
 - startet den Sidecar neu und prüft, ob er die neue Version meldet und 15 Sekunden ohne Neustart läuft. Falls nicht, werden alle Dateien aus `/var/lib/pve-sensors-update/backup/` wiederhergestellt;
-- schließt ein unterbrochenes Update (z. B. durch einen Reboot) beim nächsten Boot oder Lauf ab oder macht es rückgängig;
+- schließt ein unterbrochenes Update (z. B. durch einen Reboot) beim nächsten Boot oder Lauf ab oder macht es rückgängig, auch bei der ersten Installation;
 - installiert ein Release, das auf diesem Node fehlgeschlagen ist, nicht erneut. Jeder tägliche Lauf endet dann mit `1`, bis ein anderes Release erscheint, damit das Problem sichtbar bleibt. `--force` und der Knopf in Home Assistant versuchen es trotzdem.
 
 Die Monitoring-API aktualisiert sich nie selbst. Das Update läuft im separaten `pve-sensors-update.service`, der nach `/usr/local/bin`, `/usr/local/sbin` und `/etc/systemd/system` schreiben darf. Um nach einem Update die laufende Version zu prüfen, fragt der Updater `GET /health?compat=1` vom Node selbst ab. Das ist die einzige Anfrage, die der Sidecar von einer Loopback-Adresse (`127.0.0.0/8`) ohne Eintrag in `ALLOWED_IPS` annimmt. Sie liefert nur Version und Fähigkeiten und liest weder Sensoren noch Datenträger.

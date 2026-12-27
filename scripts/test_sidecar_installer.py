@@ -495,6 +495,92 @@ class InstallerTest(unittest.TestCase):
             code, output = self.install("", "", "")
             self.assertEqual(code, 0, output)
 
+    def power_loss_during_first_update(self):
+        """Kill the installer and its updater after the package files were replaced."""
+        self.legacy_installation()
+        files = self.publish()
+        self.path("systemd/log").unlink()
+        tool = self.root / "tools/systemctl"
+        tool.write_text(SYSTEMCTL.replace("code = 0\n", """code = 0
+if command == "daemon-reload" and os.path.exists(root + "/var/lib/pve-sensors-update/pending") \\
+        and not os.path.exists(state + "killed"):
+    open(state + "killed", "w").close()
+    updater = os.getppid()
+    with open(f"/proc/{updater}/stat") as handle:
+        installer = int(handle.read().rsplit(")", 1)[1].split()[1])
+    os.kill(installer, signal.SIGKILL)
+    os.kill(updater, signal.SIGKILL)
+""", 1))
+        code, output = self.install("", "", "", stage_left=True)
+        self.assertEqual(code, -signal.SIGKILL, output)
+        self.stop_services()
+        self.assertIn("pve-sensors-update-recover.service", self.enabled())
+        return files
+
+    def boot_recovery(self):
+        """Run what the installed boot unit runs."""
+        unit = self.path("etc/systemd/system/pve-sensors-update-recover.service").read_text()
+        command = re.search(r"(?m)^ExecStart=/usr/bin/python3 (.*)$", unit).group(1).split()
+        env = {**os.environ, "SANDBOX": str(self.root), "PATH": f"{self.root}/tools:{os.environ['PATH']}"}
+        return subprocess.run(["python3", *command], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_first_update_is_finished_at_boot_after_a_power_loss(self):
+        files = self.power_loss_during_first_update()
+        result = self.boot_recovery()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_installed(files)
+        self.assertEqual(self.running_version(), "1.2.0")
+
+    def test_incomplete_first_update_is_undone_at_boot(self):
+        self.power_loss_during_first_update()
+        # As if the power had failed one file earlier.
+        pending = self.path("var/lib/pve-sensors-update/pending")
+        journal = json.loads(pending.read_text())
+        del journal["verifying"]
+        pending.write_text(json.dumps(journal))
+        self.path("usr/local/sbin/pve-sensors-control").unlink()
+        result = self.boot_recovery()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(pending.exists())
+        self.assertIn('SIDECAR_VERSION = "1.1.1"', self.path("usr/local/bin/pve-sensors-api.py").read_text())
+        self.assertEqual({p.name for p in self.path("usr/local/sbin").iterdir()}, {"pve-sensors-update"})
+        # and the installer completes it
+        shutil.rmtree(next(self.path("var/tmp").iterdir()))
+        files = self.publish()
+        code, output = self.install("", "", "")
+        self.assertEqual(code, 0, output)
+        self.assert_installed(files)
+
+    def test_recovery_stays_if_the_first_update_cannot_be_undone(self):
+        self.legacy_installation()
+        self.publish(api='SIDECAR_VERSION = "1.2.0"\nLOOPBACK_HEALTH_PATH = "/health?compat=1"\n'
+                         "raise SystemExit(1)\n")
+        self.path("usr/local/bin/pve-sensors-api.py").write_text("raise SystemExit(1)\n")
+        code, output = self.install("", "", "")
+        self.assertEqual(code, 1, output)
+        self.assertTrue(self.path("var/lib/pve-sensors-update/pending").exists(), output)
+        self.assertTrue(self.path("usr/local/sbin/pve-sensors-update").exists())
+        self.assertIn("pve-sensors-update-recover.service", self.enabled())
+
+    def test_remote_updates_that_stay_on_are_reported(self):
+        self.publish()
+        self.assertEqual(self.install("10.0.0.1", "", "y", "", f"\x15{self.control_port}")[0], 0)
+        tool = self.root / "tools/systemctl"
+        for unit, only_stop in ((CONTROL, False), ("pve-sensors-update.path", False), (CONTROL, True)):
+            tool.write_text(SYSTEMCTL.replace("code = 0\n", f"""code = 0
+if command == "disable" and {unit!r} in units:
+    if {only_stop}:
+        os.unlink(state + {unit!r} + ".enabled")
+    sys.exit(1)
+""", 1))
+            code, output = self.install("", "", "n")
+            self.assertEqual(code, 1, output)
+            self.assertIn("could not be turned off", output)
+            self.assertRegex(output, f"disable --now .*{re.escape(unit)}")
+        tool.write_text(SYSTEMCTL)
+        code, output = self.install("", "", "n")
+        self.assertEqual(code, 0, output)
+
     def test_invalid_node_address_is_asked_again(self):
         self.publish()
         code, output = self.install("10.0.0.1", "", "y", "\x151127.0.0.1", "\x15node.example", "",
