@@ -1,0 +1,28 @@
+[Unit]
+Description=PVE Sensors Sidecar update
+After=network-online.target
+Wants=network-online.target
+
+# The updater runs in its own oneshot unit, so the API daemon keeps its
+# hardening and never gets write access to /usr.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/pve-sensors-update
+# 3: temporary problem (source unreachable, installer running), retried next run
+SuccessExitStatus=3
+# No limit: a timeout must never stop an update halfway. Every step inside
+# the updater has its own timeout.
+TimeoutStartSec=infinity
+StateDirectory=pve-sensors-update
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The package contains the API, its helpers and their systemd units.
+ReadWritePaths=/usr/local/bin /usr/local/sbin /etc/systemd/system

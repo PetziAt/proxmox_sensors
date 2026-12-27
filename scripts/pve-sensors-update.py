@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Opt-in automatic updater for the Proxmox Extended Sensors Hardware Sidecar.
+"""Verified updater for the Proxmox Extended Sensors Hardware Sidecar.
 
 Installed as /usr/local/sbin/pve-sensors-update and run by
-pve-sensors-update.service (triggered by pve-sensors-update.timer).
+pve-sensors-update.service: daily through pve-sensors-update.timer if
+AUTO_UPDATE is enabled, and at boot through pve-sensors-update-recover.service
+if an update was interrupted.
 
 Only installs the stable release described by the official manifest. The manifest
 must carry a valid Ed25519 signature of the release key installed on this node;
 files are downloaded from the signed commit and verified by SHA-256.
-Never downgrades. Rolls back if the restarted service does not stay up and
-report the expected version on GET /health?compat=1 (loopback only).
+Never downgrades. A release is installed as a whole: if the restarted service
+does not stay up and report the expected version on GET /health?compat=1
+(loopback only), every file is rolled back.
 
-An interrupted update (reboot, kill) is detected through a pending marker and
-completed or rolled back on the next run.
+A journal with the old and new checksum of every changed file is written first.
+After an interruption (reboot, kill) the next run finishes the update or undoes
+all of it. This program is itself part of the release. It is replaced last,
+after the new release was verified, and it must stay a single file: that makes
+its replacement atomic, so a complete updater exists at any time.
 """
 
 import argparse
@@ -23,6 +29,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -35,22 +42,31 @@ CONFIG_PATH = "/etc/proxmox-sensors/sidecar.conf"
 # Trust anchor for release manifests, installed by install-sidecar.sh.
 PUBLIC_KEY_PATH = "/etc/proxmox-sensors/update-public.pem"
 SIDECAR_PATH = "/usr/local/bin/pve-sensors-api.py"
+SBIN_DIR = "/usr/local/sbin"
+UNIT_DIR = "/etc/systemd/system"
 STATE_DIR = "/var/lib/pve-sensors-update"
-BACKUP_PATH = os.path.join(STATE_DIR, "pve-sensors-api.py.bak")
+# Previous version of every file changed by the last update.
+BACKUP_DIR = os.path.join(STATE_DIR, "backup")
+# Journal of an update in progress.
 PENDING_PATH = os.path.join(STATE_DIR, "pending")
-# Release (by SHA-256) that failed verification; kept across runs and rollbacks.
+# Releases (by package id) that failed verification; kept across runs and rollbacks.
 REJECTED_PATH = os.path.join(STATE_DIR, "rejected")
 # Consecutive runs that ended with a temporary error.
 RETRIES_PATH = os.path.join(STATE_DIR, "retries")
 SERVICE = "pve-sensors.service"
+# Optional HTTPS service for updates requested by Home Assistant.
+CONTROL_SERVICE = "pve-sensors-control.service"
+# Result of the last run, readable by the control service. Contains no secrets.
+STATUS_PATH = "/run/pve-sensors-update-status.json"
 # Shared with install-sidecar.sh so installer and updater never overlap.
 LOCK_PATH = "/run/pve-sensors-update.lock"
-TEMP_PREFIX = ".pve-sensors-api."
+TEMP_PREFIX = ".pve-sensors-tmp."
 
 REPO_RAW_URL = "https://raw.githubusercontent.com/Javisen/proxmox_sensors/"
 MANIFEST_URL = REPO_RAW_URL + "main/scripts/sidecar-update-manifest.json"
 SIGNATURE_URL = MANIFEST_URL + ".sig"
 MANIFEST_SCHEMA = 2
+JOURNAL_VERSION = 1
 API_FILE = "pve-sensors-api.py"
 UPDATER_FILE = "pve-sensors-update.py"
 REQUIRED_FILES = (API_FILE, UPDATER_FILE)
@@ -68,13 +84,14 @@ STABILITY_SECONDS = 15
 MANIFEST_MAX_BYTES = 8192
 HEALTH_MAX_BYTES = 4096
 SIGNATURE_BYTES = 64
-SIDECAR_MAX_BYTES = 2 * 1024 * 1024
+FILE_MAX_BYTES = 2 * 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 15
 # After this many consecutive temporary failures (one per day with the timer),
 # a persistent problem such as a missing proxy is reported as a failure.
 RETRY_LIMIT = 7
 SYSTEMCTL_TIMEOUT_SECONDS = 60
 OPENSSL_TIMEOUT_SECONDS = 15
+SELF_CHECK_TIMEOUT_SECONDS = 30
 # Stopping a service can take up to its TimeoutStopSec (90 s by default).
 RESTART_TIMEOUT_SECONDS = 150
 # Rejected releases kept per node (oldest dropped first).
@@ -181,17 +198,6 @@ def parse_version(value):
     return tuple(int(part) for part in value.split("."))
 
 
-def update_available(installed, latest):
-    """Legacy (None) is outdated; otherwise only a newer latest. Never downgrade.
-
-    Unrecognised versions never get here (UnknownVersion), matching the
-    integration, which reports no update for them.
-    """
-    if installed is None:
-        return True
-    return parse_version(latest) > parse_version(installed)
-
-
 # --- files ------------------------------------------------------------------
 
 
@@ -215,6 +221,10 @@ def atomic_write(path, data, mode, owner=None):
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
+    sync_directory(directory)
+
+
+def sync_directory(directory):
     dir_fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(dir_fd)
@@ -232,16 +242,20 @@ def write_state(path, payload):
     atomic_write(path, json.dumps(payload).encode(), 0o600)
 
 
-def sidecar_file_attributes():
-    """(mode, (uid, gid)) of the installed Sidecar, kept on update and rollback."""
-    info = os.stat(SIDECAR_PATH)
-    return stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid)
+def write_status(state, **details):
+    """Publish the state for the control service. Never fails an update."""
+    payload = {"state": state, "updated_at": time.time(), **details}
+    try:
+        atomic_write(STATUS_PATH, json.dumps(payload).encode(), 0o644)
+    except OSError as err:
+        log(f"Cannot write {STATUS_PATH}: {err}")
 
 
 def remove_stale_temp_files():
     """Remove temp files left by a killed run (called under the lock)."""
-    for directory in (os.path.dirname(SIDECAR_PATH), STATE_DIR):
-        for path in glob.glob(os.path.join(directory, TEMP_PREFIX + "*")):
+    for directory in (os.path.dirname(SIDECAR_PATH), SBIN_DIR, UNIT_DIR, STATE_DIR,
+                      BACKUP_DIR, os.path.dirname(STATUS_PATH)):
+        for path in glob.glob(os.path.join(glob.escape(directory), TEMP_PREFIX + "*")):
             try:
                 os.unlink(path)
                 log(f"Removed stale temp file {path}")
@@ -264,14 +278,27 @@ def read_pending():
         return None
     except (OSError, ValueError) as err:
         raise UpdateError(_broken_marker(err)) from err
-    if not isinstance(pending, dict) or not isinstance(pending.get("target"), str):
+    if not isinstance(pending, dict) or pending.get("journal") != JOURNAL_VERSION \
+            or not all(isinstance(pending.get(key), str) for key in ("target", "id")) \
+            or not isinstance(pending.get("files"), list) \
+            or not all(_valid_journal_file(entry) for entry in pending["files"]):
         raise UpdateError(_broken_marker("unexpected content"))
     return pending
 
 
+def _valid_journal_file(entry):
+    return (
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(key), str) for key in ("name", "path", "new"))
+        and (entry.get("old") is None or isinstance(entry["old"], str))
+        and type(entry.get("mode")) is int
+        and isinstance(entry.get("owner"), list) and len(entry["owner"]) == 2
+    )
+
+
 def _broken_marker(reason):
     return (f"Unreadable pending marker {PENDING_PATH} ({reason}). Check that "
-            f"{SERVICE} runs the intended version, then delete {PENDING_PATH}")
+            f"{SERVICE} runs, delete {PENDING_PATH} and run the Sidecar installer again")
 
 
 def write_pending(pending):
@@ -282,7 +309,7 @@ def clear_pending():
     _remove(PENDING_PATH)
 
 
-# Rejected releases: every SHA-256 that failed verification on this node.
+# Rejected releases: every package id that failed verification on this node.
 
 
 def _read_rejected():
@@ -296,18 +323,18 @@ def _read_rejected():
     entries = data.get("rejected") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         raise UpdateError(f"Invalid content in {REJECTED_PATH}")
-    return [e for e in entries if isinstance(e, dict) and isinstance(e.get("sha256"), str)]
+    return [e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)]
 
 
-def mark_rejected(sha256, version):
-    entries = [e for e in _read_rejected() if e["sha256"] != sha256]
-    entries.append({"sha256": sha256, "version": version})
+def mark_rejected(release_id, version):
+    entries = [e for e in _read_rejected() if e["id"] != release_id]
+    entries.append({"id": release_id, "version": version})
     write_state(REJECTED_PATH, {"rejected": entries[-REJECTED_KEEP:]})
 
 
-def unmark_rejected(sha256):
+def unmark_rejected(release_id):
     entries = _read_rejected()
-    remaining = [e for e in entries if e["sha256"] != sha256]
+    remaining = [e for e in entries if e["id"] != release_id]
     if len(remaining) == len(entries):
         return
     if remaining:
@@ -316,8 +343,8 @@ def unmark_rejected(sha256):
         _remove(REJECTED_PATH)
 
 
-def is_rejected(sha256):
-    return any(e["sha256"] == sha256 for e in _read_rejected())
+def is_rejected(release_id):
+    return any(e["id"] == release_id for e in _read_rejected())
 
 
 # Consecutive runs that ended with a temporary error.
@@ -475,25 +502,146 @@ def fetch_release():
     return parse_manifest(manifest)
 
 
+def package_id(release):
+    """Identifies the content of a release, independent of how often it is signed."""
+    content = {"version": release["version"], "files": release["files"]}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
 def file_url(release, name):
     return f"{REPO_RAW_URL}{release['revision']}/scripts/{name}"
 
 
-def verify_download(data, release):
-    expected = release["files"][API_FILE]
+def verify_file(name, data, release):
+    expected = release["files"][name]
     digest = hashlib.sha256(data).hexdigest()
     if digest != expected:
-        raise UpdateError(f"SHA-256 mismatch: expected {expected}, got {digest}")
+        raise UpdateError(f"SHA-256 mismatch for {name}: expected {expected}, got {digest}")
+    if name.endswith(".py"):
+        try:
+            source = data.decode("utf-8")
+            ast.parse(source)
+        except (SyntaxError, ValueError) as err:
+            raise UpdateError(f"{name} is not valid Python: {err}") from err
+        if name == API_FILE:
+            version, has_loopback = inspect_source(source)
+            if version != release["version"]:
+                raise UpdateError(
+                    f"{name} reports {version}, manifest says {release['version']}")
+            if not has_loopback:
+                raise UpdateError(f"{name} cannot be verified (no loopback health check)")
+        elif name == UPDATER_FILE:
+            check_updater_starts(data)
+
+
+def check_updater_starts(data):
+    """An updater that does not even start could never repair itself."""
+    ensure_state_dir()
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, dir=STATE_DIR) as directory:
+        path = os.path.join(directory, UPDATER_FILE)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        try:
+            result = subprocess.run([sys.executable, "-I", path, "--help"], check=False,
+                                    capture_output=True, timeout=SELF_CHECK_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            raise UpdateError(f"The new {UPDATER_FILE} does not start: {err}") from err
+    if result.returncode != 0:
+        raise UpdateError(f"The new {UPDATER_FILE} does not start on this node")
+
+
+def download_changes(release, changes):
+    """Fetch and verify every changed file before anything is installed."""
+    contents = {}
+    for change in changes:
+        name = change["name"]
+        data = fetch(file_url(release, name), FILE_MAX_BYTES)
+        verify_file(name, data, release)
+        contents[name] = data
+    return contents
+
+
+# --- package files on this node -----------------------------------------------
+
+
+def target_path(name):
+    if name == API_FILE:
+        return SIDECAR_PATH
+    if name.endswith(".py"):
+        return os.path.join(SBIN_DIR, name[:-len(".py")])
+    return os.path.join(UNIT_DIR, name)
+
+
+def is_unit(name):
+    return not name.endswith(".py")
+
+
+def file_digest(path):
+    """SHA-256 of an installed file, None if it does not exist."""
     try:
-        version, has_loopback = inspect_source(data.decode("utf-8"))
-    except UnicodeError as err:
-        raise UpdateError(f"Downloaded Sidecar is not valid UTF-8: {err}") from err
-    if version != release["version"]:
-        raise UpdateError(
-            f"Downloaded Sidecar reports {version}, manifest says {release['version']}"
-        )
-    if not has_loopback:
-        raise UpdateError("Downloaded Sidecar cannot be verified (no loopback health check)")
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise UpdateError(f"{path} is not a regular file, not touching it")
+    return hashlib.sha256(read_file(path)).hexdigest()
+
+
+def find_changes(release):
+    """Journal entries for every file that differs from the release."""
+    changes = []
+    for name, new in sorted(release["files"].items()):
+        path = target_path(name)
+        old = file_digest(path)
+        if old == new:
+            continue
+        if old is None:
+            mode = 0o644 if is_unit(name) else 0o755
+            owner = (os.geteuid(), os.getegid())
+        else:
+            # Keep permissions an administrator may have restricted.
+            info = os.stat(path)
+            mode, owner = stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid)
+        changes.append({"name": name, "path": path, "old": old, "new": new,
+                        "mode": mode, "owner": list(owner)})
+    return changes
+
+
+def backup_path(entry):
+    return os.path.join(BACKUP_DIR, entry["name"])
+
+
+def create_backups(entries):
+    ensure_state_dir()
+    shutil.rmtree(BACKUP_DIR, ignore_errors=True)
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    for entry in entries:
+        if entry["old"] is not None:
+            data = read_file(entry["path"])
+            if hashlib.sha256(data).hexdigest() != entry["old"]:
+                raise UpdateError(f"{entry['path']} changed during the update")
+            atomic_write(backup_path(entry), data, 0o600)
+
+
+def install_files(entries, contents):
+    for entry in entries:
+        atomic_write(entry["path"], contents[entry["name"]], entry["mode"], tuple(entry["owner"]))
+
+
+def restore_files(entries):
+    """Bring every file back to its state before the update."""
+    for entry in entries:
+        path = entry["path"]
+        if file_digest(path) == entry["old"]:
+            continue
+        if entry["old"] is None:
+            _remove(path)
+            sync_directory(os.path.dirname(path))
+            continue
+        data = read_file(backup_path(entry))
+        if hashlib.sha256(data).hexdigest() != entry["old"]:
+            raise UpdateError(f"Backup {backup_path(entry)} is damaged")
+        atomic_write(path, data, entry["mode"], tuple(entry["owner"]))
 
 
 # --- service ----------------------------------------------------------------
@@ -512,8 +660,12 @@ def systemctl(*args, timeout=SYSTEMCTL_TIMEOUT_SECONDS):
         return subprocess.CompletedProcess(args, 127, "", str(err))
 
 
-def service_active():
-    return systemctl("is-active", "--quiet", SERVICE).returncode == 0
+def service_active(service=None):
+    return systemctl("is-active", "--quiet", service or SERVICE).returncode == 0
+
+
+def control_ready():
+    return service_active(CONTROL_SERVICE)
 
 
 def service_restarts():
@@ -536,6 +688,35 @@ def restart_service():
             f"{result.stderr.strip()}")
         return False
     return True
+
+
+def activate(pending):
+    """Make systemd and the services use the files now on disk.
+
+    Runs every step even if one fails: during a rollback, the restored service
+    still has to be restarted when e.g. daemon-reload timed out.
+    """
+    success = True
+    units = [entry["name"] for entry in pending["files"] if is_unit(entry["name"])]
+    if units:
+        result = systemctl("daemon-reload")
+        if result.returncode != 0:
+            log(f"systemctl daemon-reload failed: {result.stderr.strip()}")
+            success = False
+        # Running timers and path units keep their old settings until restarted.
+        # try-restart leaves units alone that the administrator did not enable.
+        for name in units:
+            if name.endswith((".timer", ".path")):
+                systemctl("try-restart", name)
+    if not restart_service():
+        success = False
+    if pending.get("control"):
+        systemctl("reset-failed", CONTROL_SERVICE)
+        result = systemctl("restart", CONTROL_SERVICE, timeout=RESTART_TIMEOUT_SECONDS)
+        if result.returncode != 0:
+            log(f"systemctl restart {CONTROL_SERVICE} failed: {result.stderr.strip()}")
+            success = False
+    return success
 
 
 def running_version():
@@ -592,155 +773,206 @@ def verify_service(expected, check_health):
 # --- update and rollback -----------------------------------------------------
 
 
+def verify_release(expected, check_health, control):
+    if not verify_service(expected, check_health):
+        return False
+    # Checked after the stability window: a crash loop shows up by then.
+    if control and not control_ready():
+        log(f"{CONTROL_SERVICE} does not run after the update")
+        return False
+    return True
+
+
 def finish_update(pending, message):
     clear_pending()
-    unmark_rejected(pending.get("sha256"))
+    unmark_rejected(pending["id"])
     log(message)
+    write_status("installed", version=pending["target"], previous=pending.get("previous"))
     return EXIT_OK
 
 
-def rollback(pending):
-    """Restore the backup. Never raises: any error is a failed rollback (exit 2)
-    and the pending marker stays for the next run."""
+def rollback(pending, reject=True):
+    """Restore every file. Never raises: any error is a failed rollback (exit 2)
+    and the journal stays for the next run.
+
+    With REJECT, the release is not installed again until --force. Without it,
+    the update was only interrupted and may be repeated.
+    """
     previous = pending.get("previous")
+    label = previous or "Legacy"
     try:
-        log(f"Rolling back to {previous or 'Legacy'}")
-        # A release that failed once is not installed or accepted again (until
-        # --force). Stored outside the pending marker so it survives the rollback.
-        pending["rejected"] = True
-        try:
-            write_pending(pending)
-            mark_rejected(pending.get("sha256"), pending["target"])
-        except (OSError, UpdateError) as err:
-            log(f"Could not mark {pending['target']} as rejected: {err}")
-        mode = pending.get("mode", 0o755)
-        owner = pending.get("owner")
-        atomic_write(SIDECAR_PATH, read_file(BACKUP_PATH), mode,
-                     tuple(owner) if owner else None)
-        restart_service()
-        if verify_service(previous, check_health=bool(pending.get("previous_loopback"))):
+        log(f"Rolling back to {label}")
+        if reject:
+            # Stored outside the journal as well, so it survives the rollback.
+            pending["rejected"] = True
+            try:
+                write_pending(pending)
+                mark_rejected(pending["id"], pending["target"])
+            except (OSError, UpdateError) as err:
+                log(f"Could not mark {pending['target']} as rejected: {err}")
+        restore_files(pending["files"])
+        # Always restart: the failed build may still run, and without a health
+        # check "active" cannot tell it apart from the restored one. A failed
+        # systemctl is only logged, the verification decides.
+        activate(pending)
+        if verify_release(previous, bool(pending.get("previous_loopback")),
+                          bool(pending.get("control"))):
             clear_pending()
-            log(f"Rolled back to {previous or 'Legacy'}")
+            log(f"Rolled back to {label}")
+            write_status("rolled_back", version=previous, target=pending["target"])
             return EXIT_FAILED
-        log(f"Rollback failed: check {SERVICE} manually, backup at {BACKUP_PATH}")
+        reason = f"{SERVICE} does not run properly after the rollback"
     except Exception as err:  # noqa: BLE001 - any failure here needs a human
-        log(f"Rollback failed: {err}. Check {SERVICE} manually, backup at {BACKUP_PATH}")
+        reason = str(err)
+    log(f"Rollback failed: {reason}. Check {SERVICE} manually, backups are in {BACKUP_DIR}")
+    write_status("rollback_failed", version=previous, target=pending["target"],
+                 reason=reason[:300])
     return EXIT_ROLLBACK_FAILED
 
 
 def resume_pending(pending):
-    """Finish an update that was interrupted after the pending marker was written."""
-    target = pending["target"]
+    """Finish or undo an update that was interrupted after the journal was written.
+
+    Returns (exit code, undone): undone means the node is back to the state
+    before the update and the release may be installed again.
+    """
+    target, entries = pending["target"], pending["files"]
     log(f"Found interrupted update to {target}, checking it")
-    current = read_file(SIDECAR_PATH)
-    if os.path.exists(BACKUP_PATH) and current == read_file(BACKUP_PATH):
-        # Interrupted before the replace, or during a rollback: verify the old one.
-        previous = pending.get("previous")
-        check_health = bool(pending.get("previous_loopback"))
-        if pending.get("rejected") or not check_health:
-            # The rejected build may still be running, and without a health check
-            # "active" cannot tell it apart from the restored one: always restart.
-            restart_service()
-        elif not (service_active() and running_version() == previous):
-            restart_service()
-        if verify_service(previous, check_health=check_health):
-            clear_pending()
-            if pending.get("rejected"):
-                log(f"Interrupted rollback completed, running {previous or 'Legacy'}")
-                return EXIT_FAILED
-            log("Previous Sidecar is running, interrupted update discarded")
-            return EXIT_OK
-        log(f"Previous Sidecar does not run: check {SERVICE} manually")
-        return EXIT_ROLLBACK_FAILED
-    if hashlib.sha256(current).hexdigest() != pending.get("sha256"):
-        # Neither the old nor the new file: replaced outside the updater. Leave it.
+    write_status("installing", target=target)
+    installed = [file_digest(entry["path"]) for entry in entries]
+    foreign = [entry["path"] for entry, digest in zip(entries, installed)
+               if digest not in (entry["old"], entry["new"])]
+    if foreign:
+        # Replaced outside the updater. Leave everything as it is.
         clear_pending()
-        log("Sidecar was changed outside the updater, discarding interrupted update")
+        log(f"{', '.join(foreign)} changed outside the updater, discarding interrupted update")
         if not service_active():
             log(f"{SERVICE} is not running: check it manually")
-            return EXIT_ROLLBACK_FAILED
-        return EXIT_OK
+            write_status("rollback_failed", target=target, reason=f"{SERVICE} is not running")
+            return EXIT_ROLLBACK_FAILED, False
+        write_status("failed", target=target, reason="files were changed outside the updater")
+        return EXIT_OK, False
     if pending.get("rejected"):
-        log(f"{target} already failed verification, rolling back")
-        return rollback(pending)
-    try:
-        # Interrupted before or during the restart: the old process may still run.
-        if not (service_active() and running_version() == target):
-            restart_service()
-        if verify_service(target, check_health=True):
-            return finish_update(pending, f"Interrupted update to {target} verified")
-    except Exception as err:  # noqa: BLE001 - fall back to rollback
-        log(f"Verification of {target} failed: {err}")
-    return rollback(pending)
+        log(f"{target} already failed verification")
+        return rollback(pending), False
+    if all(digest == entry["new"] for entry, digest in zip(entries, installed)):
+        try:
+            if activate(pending) and verify_release(target, True, bool(pending.get("control"))):
+                return finish_update(pending, f"Interrupted update to {target} verified"), False
+        except Exception as err:  # noqa: BLE001 - fall back to rollback
+            log(f"Verification of {target} failed: {err}")
+        return rollback(pending), False
+    # Only some files were replaced: the release was never verified, undo it.
+    result = rollback(pending, reject=False)
+    if result != EXIT_FAILED:
+        return result, False
+    log("Interrupted update undone")
+    return EXIT_OK, True
 
 
-def install(data, release, previous, previous_loopback):
-    mode, owner = sidecar_file_attributes()
-    ensure_state_dir()
-    # Backup is private and outside PATH.
-    atomic_write(BACKUP_PATH, read_file(SIDECAR_PATH), 0o600)
+def install(release, contents, changes, previous, previous_loopback):
+    create_backups(changes)
     pending = {
+        "journal": JOURNAL_VERSION,
         "target": release["version"],
-        "sha256": release["files"][API_FILE],
+        "id": package_id(release),
         "previous": previous,
         "previous_loopback": previous_loopback,
-        "mode": mode,
-        "owner": list(owner),
+        # Only require the control service to run afterwards if it did before.
+        "control": control_ready(),
+        "files": changes,
     }
+    write_status("installing", version=previous, target=release["version"])
     write_pending(pending)
-    atomic_write(SIDECAR_PATH, data, mode, owner)
 
-    # From here on the new file is live: every failure ends in a rollback.
+    # From here on every failure ends in a rollback.
+    updater = [entry for entry in changes if entry["name"] == UPDATER_FILE]
+    others = [entry for entry in changes if entry["name"] != UPDATER_FILE]
+    try:
+        install_files(others, contents)
+    except Exception as err:  # noqa: BLE001
+        # E.g. disk full: says nothing about the release, so do not reject it.
+        log(f"Cannot install files: {err}")
+        return rollback(pending, reject=False)
     try:
         log(f"Installed Sidecar {release['version']}, restarting {SERVICE}")
-        restarted = restart_service()
-        if restarted and verify_service(release["version"], check_health=True):
-            return finish_update(
-                pending, f"Sidecar updated from {previous or 'Legacy'} to {release['version']}")
-        log("Update failed verification")
+        verified = activate(pending) and verify_release(
+            release["version"], True, pending["control"])
     except Exception as err:  # noqa: BLE001 - fall back to rollback
         log(f"Update failed: {err}")
-    return rollback(pending)
+        verified = False
+    if not verified:
+        log("Update failed verification")
+        return rollback(pending)
+    try:
+        install_files(updater, contents)
+    except Exception as err:  # noqa: BLE001
+        log(f"Cannot install files: {err}")
+        return rollback(pending, reject=False)
+    if previous == release["version"]:
+        return finish_update(pending, f"Sidecar {previous} repaired")
+    return finish_update(
+        pending, f"Sidecar updated from {previous or 'Legacy'} to {release['version']}")
 
 
-def run(force=False, check_only=False):
+def run(force=False, check_only=False, resume_only=False):
     pending = read_pending()
     if pending is not None:
         if check_only:
             log(f"Interrupted update to {pending['target']} pending, run without --check")
             return EXIT_OK
-        return resume_pending(pending)
+        result, undone = resume_pending(pending)
+        if not (undone and force):
+            return result
+    if resume_only:
+        return EXIT_OK
 
     if not force and not check_only and not auto_update_enabled():
         log("AUTO_UPDATE is not enabled in sidecar.conf, nothing to do")
         return EXIT_OK
 
+    if not check_only:
+        write_status("checking")
     release = fetch_release()
-
+    latest = release["version"]
     try:
         previous, previous_loopback = inspect_file(SIDECAR_PATH)
     except UnknownVersion as err:
         log(f"{err}: not a release build, leaving it alone")
+        if not check_only:
+            write_status("failed", target=latest, reason="not a release build")
         return EXIT_OK
-    if not update_available(previous, release["version"]):
-        log(f"Sidecar {previous} is up to date (latest stable {release['version']})")
+    if previous is not None and parse_version(previous) > parse_version(latest):
+        log(f"Sidecar {previous} is newer than the latest stable {latest}, never downgrading")
+        if not check_only:
+            write_status("current", version=previous)
+        return EXIT_OK
+    changes = find_changes(release)
+    if not changes:
+        log(f"Sidecar {previous} is up to date (latest stable {latest})")
+        if not check_only:
+            write_status("current", version=previous)
         return EXIT_OK
 
-    log(f"Update available: {previous or 'Legacy'} -> {release['version']}")
-    if is_rejected(release["files"][API_FILE]):
-        log(f"Release {release['version']} failed verification on this node before "
-            "and is not installed again until a different file is released "
+    if previous == latest:
+        log(f"Sidecar {latest} is incomplete, files to repair: "
+            + ", ".join(entry["path"] for entry in changes))
+    else:
+        log(f"Update available: {previous or 'Legacy'} -> {latest}")
+    if is_rejected(package_id(release)):
+        log(f"Release {latest} failed verification on this node before "
+            "and is not installed again until a different one is released "
             "(--force overrides)")
         if check_only:
             return EXIT_OK
         if not force:
+            write_status("rejected", version=previous, target=latest)
             return EXIT_FAILED
     if check_only:
         return EXIT_OK
 
-    data = fetch(file_url(release, API_FILE), SIDECAR_MAX_BYTES)
-    verify_download(data, release)
-    return install(data, release, previous, previous_loopback)
+    contents = download_changes(release, changes)
+    return install(release, contents, changes, previous, previous_loopback)
 
 
 def open_lock():
@@ -756,6 +988,10 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--check", action="store_true", help="only report whether an update is available"
+    )
+    group.add_argument(
+        "--resume", action="store_true",
+        help="only finish or undo an interrupted update (used at boot)"
     )
     group.add_argument(
         "--force", action="store_true",
@@ -776,11 +1012,12 @@ def main(argv=None):
         try:
             if not args.check:
                 remove_stale_temp_files()
-            result = run(force=args.force, check_only=args.check)
+            result = run(force=args.force, check_only=args.check, resume_only=args.resume)
         except SourceUnavailable as err:
             if args.check:
                 log(f"Release source unavailable: {err}")
                 return EXIT_RETRY
+            write_status("failed", reason=str(err)[:300])
             try:
                 count = count_retry()
             except RetryStateError as state_err:
@@ -794,6 +1031,8 @@ def main(argv=None):
             return EXIT_RETRY
         except (UpdateError, OSError, subprocess.SubprocessError) as err:
             log(f"Update aborted: {err}")
+            if not args.check:
+                write_status("failed", reason=str(err)[:300])
             result = EXIT_FAILED
         # Any outcome other than a temporary failure ends a run of retries.
         if not args.check:

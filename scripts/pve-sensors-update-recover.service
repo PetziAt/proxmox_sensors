@@ -1,0 +1,28 @@
+[Unit]
+Description=Finish or undo an interrupted PVE Sensors Sidecar update
+# Written by pve-sensors-update before it changes anything.
+ConditionPathExists=/var/lib/pve-sensors-update/pending
+After=network-online.target
+Wants=network-online.target
+
+# Same limits as pve-sensors-update.service.
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/pve-sensors-update --resume
+SuccessExitStatus=3
+TimeoutStartSec=infinity
+StateDirectory=pve-sensors-update
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/usr/local/bin /usr/local/sbin /etc/systemd/system
+
+[Install]
+WantedBy=multi-user.target
