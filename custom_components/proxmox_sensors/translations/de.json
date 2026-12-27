@@ -132,6 +132,7 @@
       "invalid_enrollment": "Geben Sie die vollständige Sidecar-Kopplungszeichenfolge ein.",
       "sidecar_already_paired": "Dieser Sidecar oder dieser PVE-Knoten ist bereits gekoppelt.",
       "sidecar_identity_changed": "Die Kopplungszeichenfolge gehört zu einem anderen Sidecar. Wurde der Knoten neu installiert, entfernen Sie zuerst die Kopplung und koppeln Sie ihn dann neu.",
+      "sidecar_wrong_node": "Diese Kopplungszeichenfolge wurde auf einem anderen Proxmox-Knoten erzeugt. Öffnen Sie die Optionen des passenden Knotens. Die Zeichenfolge bleibt bis zu ihrem Ablauf gültig.",
       "sidecar_pair_failed": "Der Sidecar-Steuerdienst konnte nicht geprüft oder gekoppelt werden. Prüfen Sie, ob Home Assistant ihn erreicht und seine Adresse in ALLOWED_IPS steht, und erzeugen Sie dann auf dem Knoten eine neue Kopplungszeichenfolge.",
       "sidecar_node_unavailable": "Das Gerät des PVE-Knotens ist nicht verfügbar oder nicht eindeutig. Laden Sie zuerst diesen Knoten und versuchen Sie es erneut.",
       "sidecar_registry_conflict": "Das vorhandene Sidecar-Update-Gerät hat Registry-Daten, die nicht sicher verschoben werden können. Es wurde nichts geändert.",

@@ -9,7 +9,12 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/sbin/pve-sensors-update --resume
-SuccessExitStatus=3
+# 3: an installer or another run still holds the lock after 5 minutes. Without
+# automatic updates nothing else would finish the update, so try again.
+# 1 and 2: undone, or a failure that another attempt right away would not change.
+Restart=on-failure
+RestartPreventExitStatus=1 2
+RestartSec=60
 TimeoutStartSec=infinity
 StateDirectory=pve-sensors-update
 StateDirectoryMode=0700

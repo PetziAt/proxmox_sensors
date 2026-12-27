@@ -62,7 +62,7 @@ async def test_control_client_uses_enrolled_port_and_legacy_default():
         def raise_for_status(self):
             return None
 
-        content = SimpleNamespace(read=AsyncMock(return_value=b'{"protocol":1}'))
+        content = SimpleNamespace(read=AsyncMock(side_effect=[b'{"proto', b'col":1}', b""] * 2))
 
     session = SimpleNamespace(request=Mock(return_value=Response()))
     with patch("custom_components.proxmox_sensors.sidecar_control.async_get_clientsession", return_value=session):

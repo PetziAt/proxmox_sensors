@@ -9,6 +9,7 @@ the Sidecar behaves after a restart from the version of the file on disk.
 
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import shutil
@@ -146,6 +147,7 @@ class UpdaterTest(unittest.TestCase):
         self.control_active = False
         self.control_breaks = False  # control service does not start with 1.3.0
         self.systemctl_calls = []
+        self.failing_systemctl = []
         self.fetched = []
 
         u.systemctl = self.fake_systemctl
@@ -186,6 +188,8 @@ class UpdaterTest(unittest.TestCase):
 
     def fake_systemctl(self, *args, timeout=None):
         self.systemctl_calls.append(args)
+        if args in self.failing_systemctl:
+            return subprocess.CompletedProcess(args, 1, "", "failed")
         if args == ("restart", self.upd.CONTROL_SERVICE):
             broken = self.control_breaks and self.content() == self.new
             self.control_active = not broken
@@ -246,7 +250,9 @@ class UpdaterTest(unittest.TestCase):
                 self.assertEqual(leftovers, [])
 
     def run_main(self, *args):
-        with mock.patch.object(self.upd.os, "geteuid", return_value=0):
+        # Only the first call, main()'s root check: the key belongs to the real user.
+        user = os.geteuid()
+        with mock.patch.object(self.upd.os, "geteuid", side_effect=itertools.chain([0], itertools.repeat(user))):
             return self.upd.main(list(args))
 
     # --- enablement and checks ---------------------------------------------
@@ -478,12 +484,18 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.upd.run(), 0)  # not rejected, installed by the next run
         self.assertEqual(self.package(), self.new_package())
 
-    def test_pending_with_externally_replaced_sidecar(self):
-        self.interrupt_after_replace()
-        self.put(sidecar("1.5.0"))
-        self.assertEqual(self.upd.run(), 0)
-        self.assertEqual(self.content(), sidecar("1.5.0"))
-        self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+    def test_pending_with_externally_replaced_file_is_never_a_success(self):
+        for name in (API, TIMER, UPDATER_NAME):
+            self.setUp()
+            self.interrupt_after_replace()
+            Path(self.upd.target_path(name)).write_bytes(sidecar("1.5.0"))
+            before = self.package()
+            for force in (False, True):
+                self.assertEqual(self.upd.run(force=force), 2, name)
+                self.assertEqual(self.package(), before, name)
+                self.assertEqual(self.status()["state"], "rollback_failed")
+                self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+            self.assertEqual(Path(self.upd.BACKUP_DIR, API).read_bytes(), sidecar("1.2.0"))
 
     def test_interrupted_update_with_old_process_restarts_without_waiting(self):
         self.interrupt_after_replace()
@@ -577,7 +589,7 @@ class UpdaterTest(unittest.TestCase):
         self.put(sidecar("1.5.0"))
         self.active = False
         self.assertEqual(self.upd.run(), 2)
-        self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
 
     # --- review 4: recovery and failure paths -------------------------------
 
@@ -840,9 +852,71 @@ class UpdaterTest(unittest.TestCase):
 
         self.upd.systemctl = no_reload
         self.behaviour["1.3.0"] = "wrong_version"
+        self.assertEqual(self.upd.run(), 2)  # systemd may still use the new units
+        self.assertEqual(self.package(), self.old_package())
+        self.assertEqual(self.reported, "1.2.0")
+        self.upd.systemctl = original
         self.assertEqual(self.upd.run(), 1)
         self.assert_unchanged()
-        self.assertEqual(self.reported, "1.2.0")
+
+    def test_rollback_needs_a_successful_restart(self):
+        # The old release cannot be told apart from the broken one that still runs.
+        self.put(sidecar("1.1.1", loopback=False))
+        self.behaviour.update({"1.3.0": "wrong_version", "1.1.1": "restart_fails"})
+        self.assertEqual(self.upd.run(), 2)
+        self.assertEqual(self.reported, "9.9.9")
+        self.assertEqual(self.status()["state"], "rollback_failed")
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+        self.behaviour["1.1.1"] = "ok"
+        self.assertEqual(self.upd.run(), 1)
+        self.assertIsNone(self.reported)
+        self.assertEqual(self.status()["state"], "rolled_back")
+        self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+
+    def test_failed_timer_restart_fails_the_update(self):
+        self.failing_systemctl = [("try-restart", TIMER)]
+        self.assertEqual(self.upd.run(), 2)  # the restored timer does not restart either
+        self.assertEqual(self.package(), self.old_package())
+        self.failing_systemctl = []
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+
+    def test_rollback_does_not_restart_units_it_removed(self):
+        new_path = "pve-sensors-new.path"
+        self.offer_file(new_path, b"[Path]\n")
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.upd.run(), 1)
+        self.assertEqual(self.systemctl_calls.count(("try-restart", new_path)), 1)
+        self.assertEqual(self.systemctl_calls.count(("try-restart", TIMER)), 2)
+
+    def test_release_stays_rejected_if_the_rejection_cannot_be_stored(self):
+        # The first failing write is the flag in the journal, then the list of rejected
+        # releases, then the list again after the rollback.
+        for failures in range(1, 4):
+            self.setUp()
+            self.behaviour["1.3.0"] = "dead"
+            original = self.upd.write_state
+            left = [failures]
+
+            def no_space(path, payload):
+                if left[0] and self.content() == self.new or path == self.upd.REJECTED_PATH and left[0]:
+                    if path != self.upd.PENDING_PATH or payload.get("rejected"):
+                        left[0] -= 1
+                        raise OSError(28, "No space left on device")
+                return original(path, payload)
+
+            self.upd.write_state = no_space
+            self.assertEqual(self.upd.run(), 1, failures)
+            self.assertEqual(self.package(), self.old_package())
+            self.assertEqual(self.reported, "1.2.0")
+            self.assertEqual(self.status()["state"], "rolled_back")
+            left[0] = 0
+            restarts = self.restart_calls
+            for _ in range(3):
+                self.assertEqual(self.upd.run(), 1, failures)
+            self.assertEqual(self.restart_calls, restarts, failures)
+            self.assert_unchanged()
+            self.assertTrue(self.upd.is_rejected(self.upd.package_id(self.manifest)))
 
     def test_damaged_backup_is_never_restored(self):
         def damage(expected, check_health):
@@ -975,6 +1049,155 @@ class UpdaterTest(unittest.TestCase):
             self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
         self.assertEqual(self.package(), self.old_package())
 
+    # --- installer (--install-from) -------------------------------------------------
+
+    def install_from(self):
+        """Offer the current release like install-sidecar.sh does."""
+        stage = Path(tempfile.mkdtemp(dir=self.tmp))
+        raw = json.dumps(self.manifest).encode()
+        (stage / "sidecar-update-manifest.json").write_bytes(raw)
+        (stage / "sidecar-update-manifest.json.sig").write_bytes(self.key.sign(raw))
+        for name, data in {API: self.new, **self.extra}.items():
+            (stage / name).write_bytes(data)
+        return self.run_main("--install-from", str(stage))
+
+    def offer(self, version, behaviour="ok"):
+        self.new = sidecar(version)
+        self.manifest["version"] = version
+        self.manifest["files"][API] = sha256(self.new)
+        self.behaviour[version] = behaviour
+
+    def test_installer_never_downgrades(self):
+        self.assertEqual(self.upd.run(), 0)
+        self.offer("1.5.0")
+        self.assertEqual(self.upd.run(), 0)
+        before = self.package()
+        self.offer("1.3.0")
+        self.offer_file(TIMER, b"[Timer]\nOnCalendar=hourly\n")
+        restarts = self.restart_calls
+        self.assertEqual(self.install_from(), 0)
+        self.assertEqual(self.package(), before)
+        self.assertEqual(self.restart_calls, restarts + 1)  # new settings take effect
+        self.assertEqual(self.status()["version"], "1.5.0")
+
+    def test_installer_refuses_an_incomplete_newer_package(self):
+        self.put(sidecar("1.5.0"))  # without the control service
+        before = self.package()
+        self.assertEqual(self.install_from(), 1)
+        self.assertEqual(self.package(), before)
+        self.assertIn("1.5.0", self.status()["reason"])
+
+    def test_installer_replaces_a_removed_or_development_sidecar(self):
+        for prepare in (lambda: os.unlink(self.upd.SIDECAR_PATH), lambda: self.put(sidecar("2.0.0-dev"))):
+            self.setUp()
+            prepare()
+            self.assertEqual(self.install_from(), 0)
+            self.assertEqual(self.package(), self.new_package())
+
+    def unfinished_rollback(self):
+        """1.2.0 -> 1.3.0 failed, and the timer could not be restored."""
+        self.behaviour["1.3.0"] = "dead"
+        original = self.upd.atomic_write
+
+        def timer_fails(path, data, mode, owner=None):
+            if path == self.upd.target_path(TIMER) and data == OLD_FILES[TIMER]:
+                raise OSError(5, "Input/output error")
+            return original(path, data, mode, owner)
+
+        self.upd.atomic_write = timer_fails
+        self.assertEqual(self.upd.run(), 2)
+        return lambda: setattr(self.upd, "atomic_write", original)
+
+    def test_failed_repair_keeps_the_way_back(self):
+        repaired_disk = self.unfinished_rollback()
+        journal = json.loads(Path(self.upd.PENDING_PATH).read_text())
+        before = self.package()
+        for version in ("1.3.1", "1.3.2"):  # also a second attempt
+            self.offer(version, "dead")
+            self.offer_file(TIMER, b"[Timer]\nOnCalendar=hourly\n")
+            self.assertEqual(self.install_from(), 2)
+            self.assertEqual(self.package(), before)
+            self.assertEqual(self.status()["state"], "rollback_failed")
+            self.assertEqual(json.loads(Path(self.upd.PENDING_PATH).read_text()), journal)
+        repaired_disk()
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+        self.assertEqual(self.reported, "1.2.0")
+
+    def test_killed_repair_keeps_the_way_back(self):
+        kill_at, outcomes = 0, set()
+        while True:
+            kill_at += 1
+            self.setUp()
+            repaired_disk = self.unfinished_rollback()
+            self.offer("1.3.1", "dead")
+            steps, restore = self.killable(kill_at)
+            try:
+                self.install_from()
+                break
+            except KeyboardInterrupt:
+                restore()
+            repaired_disk()
+            for _ in range(3):  # finishes the repair's rollback, then the first one
+                result = self.upd.run(resume_only=True)
+            outcomes.add(result)
+            self.assertEqual(self.package(), self.old_package(), kill_at)
+            self.assertEqual(self.reported, "1.2.0", kill_at)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH), kill_at)
+        self.assertGreater(kill_at, 20)
+        self.assertEqual(outcomes, {0})
+
+    def test_successful_repair_ends_the_old_update(self):
+        self.unfinished_rollback()
+        self.offer("1.3.1")
+        self.assertEqual(self.install_from(), 0)
+        self.assertEqual(self.package(), self.new_package())
+        self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+        # the last known good files are kept until the next update
+        self.assertEqual(Path(self.upd.BACKUP_DIR, API).read_bytes(), sidecar("1.2.0"))
+        self.offer("1.3.2")
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(sorted(p.name for p in Path(self.upd.STATE_DIR).glob("backup*")), ["backup"])
+        self.assertEqual(Path(self.upd.BACKUP_DIR, API).read_bytes(), sidecar("1.3.1"))
+
+    def test_repair_after_unreadable_journal_keeps_its_backups(self):
+        self.unfinished_rollback()
+        Path(self.upd.PENDING_PATH).write_text("{broken")
+        self.offer("1.3.1")
+        self.assertEqual(self.install_from(), 0)
+        self.assertEqual(self.package(), self.new_package())
+        self.assertEqual(Path(self.upd.BACKUP_DIR, TIMER).read_bytes(), OLD_FILES[TIMER])
+
+    def test_first_installation_that_cannot_be_stopped_is_not_undone(self):
+        os.unlink(self.upd.SIDECAR_PATH)
+        self.behaviour["1.3.0"] = "wrong_version"
+        self.failing_systemctl = [("stop", self.upd.SERVICE)]
+        self.assertEqual(self.install_from(), 2)
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+
+    def test_journal_format_of_released_updaters_is_understood(self):
+        # Never adapt this sample: a new updater may have to finish an update that
+        # an older one started. A new format needs a second sample.
+        paths = {API: self.upd.SIDECAR_PATH, TIMER: self.upd.target_path(TIMER)}
+        old = {API: sidecar("1.2.0"), TIMER: OLD_FILES[TIMER]}
+        new = {API: self.new, TIMER: NEW_FILES[TIMER]}
+        for replaced, result in (((API,), 0), ((API, TIMER), 0)):
+            for name in paths:
+                Path(paths[name]).write_bytes(new[name] if name in replaced else old[name])
+                backup = Path(self.upd.BACKUP_DIR, name)
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_bytes(old[name])
+            Path(self.upd.PENDING_PATH).write_text(json.dumps({
+                "journal": 1, "target": "1.3.0", "id": "f" * 64, "previous": "1.2.0",
+                "previous_loopback": True, "fresh": False, "control": False,
+                "files": [{"name": name, "path": paths[name], "old": sha256(old[name]),
+                           "new": sha256(new[name]), "mode": 420,
+                           "owner": [os.geteuid(), os.getegid()]} for name in paths]}))
+            self.assertEqual(self.run_main("--resume"), result)
+            expected = new if len(replaced) == 2 else old
+            self.assertEqual({n: Path(p).read_bytes() for n, p in paths.items()}, expected)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+
     # --- requests from Home Assistant -------------------------------------------
 
     def request(self):
@@ -996,6 +1219,47 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.package(), self.new_package())
 
+    def test_status_tells_whether_the_run_was_requested(self):
+        self.run_main()
+        self.assertNotIn("requested", self.status())
+        self.request()
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.status()["state"], self.status()["requested"]), ("current", True))
+
+    def test_requested_update_stays_requested_after_an_interruption(self):
+        self.request()
+        original, self.upd.restart_service = self.upd.restart_service, mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_main()
+        os.unlink(self.upd.STATUS_PATH)  # reboot
+        self.upd.restart_service = original
+        self.upd._requested = False
+        self.assertEqual(self.run_main("--resume"), 0)
+        self.assertIs(self.status()["requested"], True)
+
+    def test_resume_waits_for_the_lock(self):
+        self.assertTrue(self.run_until_killed(8))
+        import fcntl
+        with open(self.upd.LOCK_PATH, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            clock = self.upd.time
+            clock.on_sleep = lambda _seconds: clock.now >= 60 and fcntl.flock(held, fcntl.LOCK_UN)
+            self.assertEqual(self.run_main("--resume"), 0)
+        self.assert_unchanged()
+
+    def test_resume_reports_a_lock_that_stays_busy(self):
+        self.assertTrue(self.run_until_killed(8))
+        import fcntl
+        with open(self.upd.LOCK_PATH, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.run_main("--resume"), 3)
+        self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+        # systemd tries again on this exit code instead of calling it a success
+        unit = (UPDATER.parent / "pve-sensors-update-recover.service").read_text()
+        self.assertNotIn("SuccessExitStatus", unit)
+        self.assertIn("\nRestart=on-failure\n", unit)
+        self.assertIn("\nRestartPreventExitStatus=1 2\n", unit)
+
     def test_check_and_resume_leave_the_request(self):
         self.request()
         self.run_main("--check")
@@ -1009,7 +1273,7 @@ class UpdaterTest(unittest.TestCase):
         with open(self.upd.LOCK_PATH, "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertEqual(self.run_main(), 3)
-            self.assertGreaterEqual(self.upd.time.now, self.upd.REQUEST_LOCK_SECONDS)
+            self.assertGreaterEqual(self.upd.time.now, self.upd.LOCK_WAIT_SECONDS)
         # removed all the same: the path unit must not start an endless loop
         self.assertFalse(os.path.exists(self.upd.REQUEST_PATH))
         self.assertEqual(self.status()["state"], "failed")

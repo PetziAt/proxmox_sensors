@@ -137,6 +137,7 @@
       "invalid_enrollment": "Enter the complete Sidecar enrollment string.",
       "sidecar_already_paired": "This Sidecar or this PVE node is already paired.",
       "sidecar_identity_changed": "The enrollment string belongs to a different Sidecar. If the node was reinstalled, remove the pairing first and pair it again.",
+      "sidecar_wrong_node": "This enrollment string was created on another Proxmox node. Open the options of the matching node. The string stays valid until it expires.",
       "sidecar_pair_failed": "Could not verify or pair the Sidecar control service. Check that Home Assistant can reach it and that its address is in ALLOWED_IPS, then create a new enrollment string on the node.",
       "sidecar_node_unavailable": "The PVE node device is unavailable or ambiguous. Load that node first and try again.",
       "sidecar_registry_conflict": "The existing Sidecar update device has Registry data that cannot be moved safely. Nothing was changed.",

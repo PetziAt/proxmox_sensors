@@ -136,6 +136,7 @@ class SidecarControlUpdate(UpdateEntity):
             "status": status.get("state"),
             "reason": status.get("reason"),
             "updated_at": updated_at if isinstance(updated_at, (int, float)) else 0,
+            "requested": status.get("requested") is True,
         }
         # Both times come from the node, so its clock may differ from ours. A
         # killed updater never leaves "installing"; do not wait for it forever.
@@ -199,8 +200,10 @@ class SidecarControlUpdate(UpdateEntity):
                 _LOGGER.debug("Waiting for the Sidecar update control: %s", _describe(err))
                 continue
             state = self._status["status"]
-            if self._status == before or state in ("checking", "installing", "unknown", None):
-                continue  # "unknown": no status file, for example after a reboot
+            if self._status == before or not self._status["requested"]:
+                continue  # the result of an earlier run or of the daily one
+            if state in ("checking", "installing", "unknown", None):
+                continue
             if state in ("installed", "current"):
                 return
             raise _error(

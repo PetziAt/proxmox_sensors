@@ -222,7 +222,7 @@ class InstallerTest(unittest.TestCase):
 
     # --- running the installer ----------------------------------------------------
 
-    def install(self, *answers):
+    def install(self, *answers, stage_left=False):
         """Run the installer on a terminal. ANSWERS are typed at the prompts, "" keeps
         the default, a leading ^U replaces it. Returns (exit code, output)."""
         pid, terminal = pty.fork()
@@ -256,7 +256,7 @@ class InstallerTest(unittest.TestCase):
         code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
         text = output.decode(errors="replace")
         self.assertEqual(answers, [], text)
-        self.assertEqual(list((self.root / "var/tmp").iterdir()), [], "stage directory left behind")
+        self.assertEqual(any((self.root / "var/tmp").iterdir()), stage_left, "stage directory")
         return code, text
 
     def path(self, name):
@@ -447,6 +447,73 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(self.enabled(), {"pve-sensors.service"})
         self.assertIsNotNone(self.running_version())
         self.assertFalse(self.path("etc/proxmox-sensors/update-public.pem").exists())
+
+    def test_key_installed_by_a_parallel_run_is_not_replaced(self):
+        for signed in (True, False):
+            self.setUp()
+            key = self.path("etc/proxmox-sensors/update-public.pem")
+            # The other installer finishes while this one waits for the lock.
+            (self.root / "tools/flock").write_text(
+                f"#!/bin/sh\nmkdir -p {key.parent}\ncp {self.keys}/other.pub {key}\n")
+            (self.root / "tools/flock").chmod(0o755)
+            if signed:
+                self.publish()
+            else:
+                (self.path("web/main/scripts") / "pve-sensors-api.py").write_text(
+                    self.adapt("pve-sensors-api.py"))
+            code, output = self.install(*(("10.0.0.1", "", "") if signed else ("10.0.0.1",)))
+            self.assertEqual(code, 1, output)
+            self.assertEqual(list(self.snapshot()), [str(key)])
+            self.assertEqual(key.read_bytes(), (self.keys / "other.pub").read_bytes())
+
+    def test_killed_installer_never_leaves_a_truncated_file(self):
+        real = shutil.which("mv")
+        names = ("etc/proxmox-sensors/sidecar.conf", "etc/systemd/system/pve-sensors.service",
+                 "etc/proxmox-sensors/update-public.pem")
+        for number in (1, 2, 3):
+            self.setUp()
+            self.legacy_installation()
+            self.publish()
+            before = [self.path(n).read_bytes() if self.path(n).exists() else None for n in names]
+            (self.root / "tools/mv").write_text(
+                f'#!/bin/sh\necho x >>{self.root}/moves\n'
+                f'[ "$(wc -l <{self.root}/moves)" = {number} ] && kill -9 "$PPID" && exit 1\n'
+                f'exec {real} "$@"\n')
+            (self.root / "tools/mv").chmod(0o755)
+            code, output = self.install("\x1510.0.0.1", "y", "", stage_left=True)
+            self.assertEqual(code, -signal.SIGKILL, output)
+            for index, name in enumerate(names):
+                content = self.path(name).read_bytes() if self.path(name).exists() else None
+                if index >= number - 1:
+                    self.assertEqual(content, before[index], name)
+                else:
+                    self.assertNotEqual(content, before[index], name)
+                    self.assertTrue(content.endswith(b"\n"), name)
+            self.assertEqual(self.running_version(), None)  # 1.1.1 without loopback check
+            (self.root / "tools/mv").unlink()
+            shutil.rmtree(next(self.path("var/tmp").iterdir()))
+            code, output = self.install("", "", "")
+            self.assertEqual(code, 0, output)
+
+    def test_invalid_node_address_is_asked_again(self):
+        self.publish()
+        code, output = self.install("10.0.0.1", "", "y", "\x151127.0.0.1", "\x15node.example", "",
+                                    f"\x15{self.control_port}")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("Invalid IPv4 address"), 2)
+        config = json.loads(self.path("etc/proxmox-sensors-control/control.json").read_text())
+        self.assertEqual(config["node_ip"], "127.0.0.1")
+
+    def test_newer_sidecar_is_kept_but_reconfigured(self):
+        newer = self.publish("1.5.0")
+        self.assertEqual(self.install("10.0.0.1", "", "")[0], 0)
+        self.publish("1.3.0")
+        code, output = self.install("\x1510.0.0.2", "y", "")
+        self.assertEqual(code, 0, output)
+        self.assertIn("keeping it", output)
+        self.assert_installed(newer)
+        self.assertEqual(self.running_version(), "1.5.0")
+        self.assertEqual(self.config(), ["ALLOWED_IPS=10.0.0.2", "AUTO_UPDATE=true"])
 
     def test_failing_control_service_does_not_affect_monitoring(self):
         self.publish()

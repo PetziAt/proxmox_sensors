@@ -55,6 +55,17 @@ download() {  # $1 = path below the repository, $2 = destination
     || fail "cannot download $1. Nothing was changed."
 }
 
+check_release_key() {
+  if ((!SIGNED)); then
+    [[ ! -e "${KEY_PATH}" ]] \
+      || fail "no signed release found, but this node only accepts signed ones. Nothing was changed."
+  elif [[ -e "${KEY_PATH}" ]] && ! cmp -s -- "${KEY_PATH}" "${STAGE}/key.pem"; then
+    echo "The release key differs from ${KEY_PATH}, which this node trusts." >&2
+    echo "If the project announced a new key, delete that file and run the installer again." >&2
+    fail "release key changed. Nothing was changed."
+  fi
+}
+
 MANIFEST="sidecar-update-manifest.json"
 echo "Looking up the current Sidecar release..."
 HTTP_STATUS="$(curl -sSL --proto '=https' --proto-redir '=https' -w '%{http_code}' \
@@ -73,11 +84,7 @@ if ((SIGNED)); then
   download "main/scripts/sidecar-update-public.pem" "${STAGE}/key.pem"
   # The key is trusted on first use, like this installer itself. Later it must
   # not change silently.
-  if [[ -e "${KEY_PATH}" ]] && ! cmp -s -- "${KEY_PATH}" "${STAGE}/key.pem"; then
-    echo "The release key differs from ${KEY_PATH}, which this node trusts." >&2
-    echo "If the project announced a new key, delete that file and run the installer again." >&2
-    fail "release key changed. Nothing was changed."
-  fi
+  check_release_key
   openssl pkeyutl -verify -rawin -pubin -inkey "${STAGE}/key.pem" \
     -in "${STAGE}/${MANIFEST}" -sigfile "${STAGE}/${MANIFEST}.sig" >/dev/null 2>&1 \
     || fail "the release signature is not valid. Right after a release, try again in a few minutes."
@@ -107,9 +114,7 @@ PY
     || fail "checksum mismatch. Nothing was changed."
 else
   # Before the first signed release, install the monitoring API as before.
-  if [[ -e "${KEY_PATH}" ]]; then
-    fail "no signed release found, but this node only accepts signed ones. Nothing was changed."
-  fi
+  check_release_key
   echo "No signed release has been published yet. Installing the monitoring service only,"
   echo "without automatic updates and updates from Home Assistant."
   download "main/scripts/pve-sensors-api.py" "${STAGE}/pve-sensors-api.py"
@@ -202,7 +207,7 @@ if ((SIGNED)); then
 fi
 
 if [[ "${REMOTE_UPDATE}" == "true" ]]; then
-  # The update service is IPv4 only for now. Monitoring accepts IPv6 as before.
+  # The update service is IPv4 only for now. IPv6 entries stay in the list.
   HA_IPV4=""
   IFS=',' read -r -a ALLOWED_LIST <<<"${ALLOWED_IPS}"
   for address in "${ALLOWED_LIST[@]}"; do
@@ -271,6 +276,7 @@ fi
 if [[ "$(config_checksum)" != "${CONFIG_SNAPSHOT}" ]]; then
   fail "${CONFIG_PATH} was changed while you answered the prompts. Run the installer again."
 fi
+check_release_key  # the other run may have installed the first key
 
 if ! command -v sensors >/dev/null 2>&1; then
   echo "Installing lm-sensors for the /sensors endpoint..."
@@ -281,10 +287,20 @@ fi
 # Keep the current configuration and unit to restore them if anything fails.
 SAVED="${STAGE}/saved"
 mkdir -- "${SAVED}"
+# Replaces $1 with stdin in one step. A power loss leaves the old or the new
+# file, never a truncated one. Each of these files works with the old Sidecar too.
+replace_file() {
+  local temporary
+  temporary="$(mktemp "$(dirname "$1")/.pve-sensors-tmp.XXXXXX")"
+  cat >"${temporary}"
+  chmod 0644 "${temporary}"
+  sync -- "${temporary}"
+  mv -f -- "${temporary}" "$1"
+}
 save_file() { if [[ -e "$1" ]]; then cp -p -- "$1" "${SAVED}/$(basename "$1")"; fi; }
 restore_file() {
   if [[ -e "${SAVED}/$(basename "$1")" ]]; then
-    cp -p -- "${SAVED}/$(basename "$1")" "$1"
+    cp -p -- "${SAVED}/$(basename "$1")" "$1.pve-sensors-tmp" && mv -f -- "$1.pve-sensors-tmp" "$1"
   else
     rm -f -- "$1"
   fi
@@ -313,7 +329,7 @@ trap undo_installation EXIT
 
 install -d -m 0755 "${CONFIG_DIR}" /usr/local/sbin
 # Set only ALLOWED_IPS and AUTO_UPDATE, keep every other line (e.g. SMART_*).
-python3 - "${CONFIG_PATH}" "${ALLOWED_IPS}" "${AUTO_UPDATE}" <<'PY'
+python3 - "${CONFIG_PATH}" "${ALLOWED_IPS}" "${AUTO_UPDATE}" >"${STAGE}/sidecar.conf" <<'PY'
 from pathlib import Path
 import sys
 
@@ -322,11 +338,12 @@ values = {"ALLOWED_IPS": sys.argv[2], "AUTO_UPDATE": sys.argv[3]}
 lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 lines = [line for line in lines if line.strip().split("=", 1)[0].strip() not in values]
 lines.extend(f"{key}={value}" for key, value in values.items())
-path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+print("\n".join(lines))
 PY
-chmod 0644 "${CONFIG_PATH}"
+replace_file "${CONFIG_PATH}" <"${STAGE}/sidecar.conf"
 
-cat > "${SERVICE_PATH}" <<'EOF'
+replace_file "${SERVICE_PATH}" <<'EOF'
 [Unit]
 Description=PVE Sensors API
 After=network-online.target
@@ -350,7 +367,7 @@ systemctl daemon-reload
 systemctl enable pve-sensors.service >/dev/null
 
 if ((SIGNED)); then
-  install -o root -g root -m 0644 -- "${STAGE}/key.pem" "${KEY_PATH}"
+  if [[ ! -e "${KEY_PATH}" ]]; then replace_file "${KEY_PATH}" <"${STAGE}/key.pem"; fi
   echo "Installing and verifying the Sidecar..."
   # The updater of the new release installs all files, checks the running
   # service and rolls everything back if it does not work.
