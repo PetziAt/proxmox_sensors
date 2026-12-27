@@ -137,7 +137,10 @@ _requested = None
 
 
 def log(message):
-    print(message, flush=True)
+    try:
+        print(message, flush=True)
+    except OSError:
+        pass  # e.g. the terminal of the installer is gone, no reason to stop halfway
 
 
 # --- configuration ----------------------------------------------------------
@@ -341,10 +344,10 @@ def _read_rejected():
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as err:
-        raise UpdateError(f"Unreadable {REJECTED_PATH}: {err}") from err
+        raise UpdateError(f"Unreadable {REJECTED_PATH} ({err}), run the installer again") from err
     entries = data.get("rejected") if isinstance(data, dict) else None
     if not isinstance(entries, list):
-        raise UpdateError(f"Invalid content in {REJECTED_PATH}")
+        raise UpdateError(f"Invalid content in {REJECTED_PATH}, run the installer again")
     return [e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)]
 
 
@@ -703,21 +706,31 @@ def install_files(entries, contents):
         atomic_write(entry["path"], contents[entry["name"]], entry["mode"], tuple(entry["owner"]))
 
 
+def restore_file(pending, entry):
+    path = entry["path"]
+    if file_digest(path) == entry["old"]:
+        return
+    if entry["old"] is None:
+        _remove(path)
+        sync_directory(os.path.dirname(path))
+        return
+    backup = os.path.join(backup_directory(pending), entry["name"])
+    data = read_file(backup)
+    if hashlib.sha256(data).hexdigest() != entry["old"]:
+        raise UpdateError(f"Backup {backup} is damaged")
+    atomic_write(path, data, entry["mode"], tuple(entry["owner"]))
+
+
 def restore_files(pending):
-    """Bring every file back to its state before the update."""
+    """Bring every file back to its state before the update. Returns what went
+    wrong: one file that cannot be restored must not keep the others back."""
+    problems = []
     for entry in pending["files"]:
-        path = entry["path"]
-        if file_digest(path) == entry["old"]:
-            continue
-        if entry["old"] is None:
-            _remove(path)
-            sync_directory(os.path.dirname(path))
-            continue
-        backup = os.path.join(backup_directory(pending), entry["name"])
-        data = read_file(backup)
-        if hashlib.sha256(data).hexdigest() != entry["old"]:
-            raise UpdateError(f"Backup {backup} is damaged")
-        atomic_write(path, data, entry["mode"], tuple(entry["owner"]))
+        try:
+            restore_file(pending, entry)
+        except (OSError, UpdateError) as err:
+            problems.append(str(err))
+    return problems
 
 
 # --- service ----------------------------------------------------------------
@@ -898,7 +911,11 @@ def verify_release(expected, check_health, control):
 
 def finish_update(pending, message):
     clear_pending()
-    unmark_rejected(pending["id"])
+    # The update is complete from here on, whatever happens to other state files.
+    try:
+        unmark_rejected(pending["id"])
+    except (OSError, UpdateError) as err:
+        log(f"Could not update the rejected releases: {err}")
     log(message)
     write_status("installed", version=pending["target"], previous=pending.get("previous"))
     return EXIT_OK
@@ -930,20 +947,24 @@ def rollback(pending, reject=True):
                 write_pending(pending)
             except OSError as err:
                 log(f"Could not update the journal: {err}")
-        restore_files(pending)
+        problems = restore_files(pending)
         if pending.get("fresh"):
             # First installation: there is nothing to go back to.
             if systemctl("stop", SERVICE).returncode != 0:
-                raise UpdateError(f"cannot stop {SERVICE}")
+                problems.append(f"cannot stop {SERVICE}")
+            if problems:
+                raise UpdateError("; ".join(problems))
             log("Installation undone")
             return finish_rollback(pending, recorded)
         # Always restart, and insist on it: the failed build may still run, and
         # without a health check nothing tells it apart from the restored one.
-        if activate(pending) and verify_release(
-                previous, bool(pending.get("previous_loopback")), bool(pending.get("control"))):
+        if not (activate(pending) and verify_release(
+                previous, bool(pending.get("previous_loopback")), bool(pending.get("control")))):
+            problems.append(f"{SERVICE} does not run properly after the rollback")
+        if not problems:
             log(f"Rolled back to {label}")
             return finish_rollback(pending, recorded)
-        reason = f"{SERVICE} does not run properly after the rollback"
+        reason = "; ".join(problems)
     except Exception as err:  # noqa: BLE001 - any failure here needs a human
         reason = str(err)
     log(f"Rollback failed: {reason}. The next run tries again. Check {SERVICE}, "
@@ -1075,6 +1096,10 @@ def install(release, contents, changes, previous, previous_loopback, fresh=False
         # Without changed files (installer rerun), the release is not to blame.
         return rollback(pending, reject=bool(changes))
     try:
+        if updater:
+            # Undoing the update from here on says nothing about the release.
+            write_pending({**pending, "verifying": False})
+            pending["verifying"] = False
         install_files(updater, contents)
     except Exception as err:  # noqa: BLE001
         log(f"Cannot install files: {err}")
@@ -1162,6 +1187,13 @@ def install_from(directory):
     contents = {name: read_file(os.path.join(directory, name)) for name in release["files"]}
     for name, data in contents.items():
         verify_file(name, data, release)
+
+    try:
+        _read_rejected()
+    except UpdateError as err:
+        # Every daily run would fail on it. The damaged list is kept for a look.
+        log(f"{err}, starting a new list")
+        os.replace(REJECTED_PATH, REJECTED_PATH + ".damaged")
 
     # The old journal stays until the new one replaces it.
     unresolved, unreadable = None, False
@@ -1313,7 +1345,8 @@ def main(argv=None):
                 reset_retries()
             except RetryStateError as err:
                 log(str(err))
-                return max(result, EXIT_FAILED)
+                if not args.install_from:
+                    return max(result, EXIT_FAILED)
         return result
 
 

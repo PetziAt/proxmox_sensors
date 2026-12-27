@@ -249,6 +249,10 @@ class ServerTest(ControlTestCase):
         self.assertEqual(second["state"], "accepted")
         self.assertGreater(int(second["request"]), int(number))
 
+    def test_waiting_request_survives_the_restart_by_an_update(self):
+        unit = (Path(__file__).resolve().parent / "pve-sensors-control.service").read_text()
+        self.assertIn("\nRuntimeDirectoryPreserve=restart\n", unit)
+
     def test_request_taken_by_the_updater_meanwhile_is_created_again(self):
         Path(self.control.REQUEST_PATH).touch()
         real = os.stat
