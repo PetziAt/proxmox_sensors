@@ -148,6 +148,7 @@ class UpdaterTest(unittest.TestCase):
         self.control_breaks = False  # control service does not start with 1.3.0
         self.systemctl_calls = []
         self.failing_systemctl = []
+        self.running_units = {TIMER}  # timers and path units
         self.fetched = []
 
         u.systemctl = self.fake_systemctl
@@ -190,6 +191,17 @@ class UpdaterTest(unittest.TestCase):
         self.systemctl_calls.append(args)
         if args in self.failing_systemctl:
             return subprocess.CompletedProcess(args, 1, "", "failed")
+        unit = args[-1]
+        if unit.endswith((".timer", ".path")):
+            if args[0] == "is-active":
+                return subprocess.CompletedProcess(args, 0 if unit in self.running_units else 3, "", "")
+            if args[0] == "restart" or (args[0] == "try-restart" and unit in self.running_units):
+                # Like systemd: stopped first, so a unit that cannot start stays inactive.
+                self.running_units.discard(unit)
+                path = Path(self.upd.target_path(unit))
+                if not path.exists() or b"broken" in path.read_bytes():
+                    return subprocess.CompletedProcess(args, 1, "", "start failed")
+                self.running_units.add(unit)
         if args == ("restart", self.upd.CONTROL_SERVICE):
             broken = self.control_breaks and self.content() == self.new
             self.control_active = not broken
@@ -740,7 +752,7 @@ class UpdaterTest(unittest.TestCase):
                  for name in (CONTROL, TIMER)}
         self.assertEqual(modes[CONTROL], 0o755)
         self.assertIn(("daemon-reload",), self.systemctl_calls)
-        self.assertIn(("try-restart", TIMER), self.systemctl_calls)
+        self.assertIn(("restart", TIMER), self.systemctl_calls)
         self.assertEqual(self.status()["state"], "installed")
         self.assertEqual(self.status()["version"], "1.3.0")
 
@@ -874,7 +886,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
 
     def test_failed_timer_restart_fails_the_update(self):
-        self.failing_systemctl = [("try-restart", TIMER)]
+        self.failing_systemctl = [("restart", TIMER)]
         self.assertEqual(self.upd.run(), 2)  # the restored timer does not restart either
         self.assertEqual(self.package(), self.old_package())
         self.failing_systemctl = []
@@ -886,8 +898,128 @@ class UpdaterTest(unittest.TestCase):
         self.offer_file(new_path, b"[Path]\n")
         self.behaviour["1.3.0"] = "dead"
         self.assertEqual(self.upd.run(), 1)
-        self.assertEqual(self.systemctl_calls.count(("try-restart", new_path)), 1)
-        self.assertEqual(self.systemctl_calls.count(("try-restart", TIMER)), 2)
+        self.assertNotIn(("restart", new_path), self.systemctl_calls)
+        self.assertEqual(self.systemctl_calls.count(("restart", TIMER)), 2)
+
+    def test_units_run_again_after_a_release_that_cannot_start_them(self):
+        path_unit = "pve-sensors-update.path"
+        for name in (TIMER, path_unit):
+            self.setUp()
+            Path(self.upd.target_path(path_unit)).write_bytes(b"[Path]\n")
+            self.running_units = {TIMER, path_unit}
+            self.offer_file(path_unit, b"[Path]\n# 2\n")
+            self.offer_file(name, b"broken")
+            self.assertEqual(self.upd.run(), 1, name)
+            self.assertEqual(self.running_units, {TIMER, path_unit}, name)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+
+    def test_inactive_units_are_not_started(self):
+        for behaviour, result in (("ok", 0), ("dead", 1)):
+            self.setUp()
+            self.running_units = set()
+            self.behaviour["1.3.0"] = behaviour
+            self.assertEqual(self.upd.run(), result)
+            self.assertEqual(self.running_units, set())
+
+    def test_unknown_unit_state_changes_nothing(self):
+        self.failing_systemctl = [("is-active", "--quiet", TIMER)]
+        self.assertEqual(self.run_main(), 1)
+        self.assert_unchanged()
+
+    def full_state_directory(self, writable=()):
+        """Every write below STATE_DIR fails from the failed check on."""
+        original = self.upd.write_state
+
+        def write_state(path, payload):
+            if self.restart_calls and path not in writable:
+                raise OSError(28, "No space left on device")
+            return original(path, payload)
+
+        self.upd.write_state = write_state
+        return lambda: setattr(self.upd, "write_state", original)
+
+    def test_failed_release_is_not_installed_again_if_nothing_can_be_stored(self):
+        self.behaviour["1.3.0"] = "dead"
+        restore = self.full_state_directory()
+        self.assertEqual(self.upd.run(), 1)
+        self.assertEqual(self.package(), self.old_package())
+        restore()
+        self.behaviour["1.3.0"] = "ok"
+        self.assertEqual(self.upd.run(resume_only=True), 1)
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+        self.assertTrue(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    def test_failed_check_during_recovery_is_known_if_nothing_can_be_stored(self):
+        self.keep_updater()
+        begin, self.upd.begin_verification = (
+            self.upd.begin_verification, mock.Mock(side_effect=KeyboardInterrupt))
+        with self.assertRaises(KeyboardInterrupt):
+            self.upd.run()
+        self.assertEqual(self.package(), self.new_package())
+        self.upd.begin_verification = begin
+        self.behaviour["1.3.0"] = "dead"
+        restore = self.full_state_directory()
+        self.assertEqual(self.upd.run(resume_only=True), 1)
+        restore()
+        self.assertEqual(self.upd.run(), 1)
+        self.assert_unchanged()
+        self.assertTrue(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    def test_recovery_knows_a_rejection_that_is_missing_in_the_journal(self):
+        for forced in (False, True):  # with --force there is an older rejection as well
+            self.setUp()
+            self.keep_updater()
+            self.behaviour["1.3.0"] = "dead"
+            if forced:
+                self.assertEqual(self.upd.run(), 1)
+                self.restart_calls = 0
+            restore = self.full_state_directory(writable=[self.upd.REJECTED_PATH])
+            original, self.upd.restore_files = (
+                self.upd.restore_files, mock.Mock(side_effect=KeyboardInterrupt))
+            with self.assertRaises(KeyboardInterrupt):
+                self.upd.run(force=forced)
+            self.assertEqual(self.package(), self.new_package())
+            restore()
+            self.upd.restore_files = original
+            self.behaviour["1.3.0"] = "ok"  # starts this time
+            self.assertEqual(self.upd.run(resume_only=True), 1)
+            self.assert_unchanged()
+            self.assertTrue(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    def test_release_is_not_started_without_a_complete_journal(self):
+        original = self.upd.write_state
+
+        def no_space(path, payload):
+            if payload.get("verifying"):
+                raise OSError(28, "No space left on device")
+            return original(path, payload)
+
+        self.upd.write_state = no_space
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.upd.run(), 1)
+        self.assertEqual(self.restart_calls, 1)  # only the restored release
+        self.assert_unchanged()
+        self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
+    def test_undoing_a_verified_release_does_not_reject_it(self):
+        # The updater is replaced last. If that fails, the release itself was fine.
+        original, updater = self.upd.atomic_write, self.upd.target_path(UPDATER_NAME)
+
+        def disk_full(path, data, mode, owner=None):
+            if path == updater:
+                raise OSError(28, "No space left on device")
+            return original(path, data, mode, owner)
+
+        self.upd.atomic_write = disk_full
+        verify, self.upd.verify_release = self.upd.verify_release, lambda previous, *_: previous == "1.3.0"
+        self.assertEqual(self.upd.run(), 2)  # old files are back, but the check failed
+        self.upd.atomic_write, self.upd.verify_release = original, verify
+        self.assertEqual(self.upd.run(), 0)
+        self.assert_unchanged()
+        self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+        self.assertEqual(self.upd.run(), 0)
+        self.assertEqual(self.package(), self.new_package())
 
     def test_release_stays_rejected_if_the_rejection_cannot_be_stored(self):
         # The first failing write is the flag in the journal, then the list of rejected
@@ -1013,7 +1145,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertGreater(kill_at, 25)
 
     def test_killed_again_while_recovering(self):
-        first = 8  # some files replaced, see the assertion
+        first = 9  # some files replaced, see the assertion
         for second in range(1, 40):
             self.fresh_node("ok")
             self.assertTrue(self.run_until_killed(first))
@@ -1028,7 +1160,7 @@ class UpdaterTest(unittest.TestCase):
         self.fail("recovery never completed")
 
     def test_forced_run_installs_after_undoing(self):
-        self.assertTrue(self.run_until_killed(8))
+        self.assertTrue(self.run_until_killed(9))
         self.assertEqual(self.upd.run(force=True), 0)
         self.assertEqual(self.package(), self.new_package())
 
@@ -1238,7 +1370,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertIs(self.status()["requested"], True)
 
     def test_resume_waits_for_the_lock(self):
-        self.assertTrue(self.run_until_killed(8))
+        self.assertTrue(self.run_until_killed(9))
         import fcntl
         with open(self.upd.LOCK_PATH, "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -1248,7 +1380,7 @@ class UpdaterTest(unittest.TestCase):
         self.assert_unchanged()
 
     def test_resume_reports_a_lock_that_stays_busy(self):
-        self.assertTrue(self.run_until_killed(8))
+        self.assertTrue(self.run_until_killed(9))
         import fcntl
         with open(self.upd.LOCK_PATH, "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
