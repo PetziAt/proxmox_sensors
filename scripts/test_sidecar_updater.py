@@ -1334,6 +1334,7 @@ class UpdaterTest(unittest.TestCase):
 
     def request(self):
         Path(self.upd.REQUEST_PATH).touch()
+        self.number = str(os.stat(self.upd.REQUEST_PATH).st_mtime_ns)
 
     def test_request_works_without_auto_update_and_is_used_once(self):
         self.write_conf("AUTO_UPDATE=false\n")
@@ -1356,7 +1357,7 @@ class UpdaterTest(unittest.TestCase):
         self.assertNotIn("requested", self.status())
         self.request()
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual((self.status()["state"], self.status()["requested"]), ("current", True))
+        self.assertEqual((self.status()["state"], self.status()["requested"]), ("current", self.number))
 
     def test_requested_update_stays_requested_after_an_interruption(self):
         self.request()
@@ -1365,9 +1366,9 @@ class UpdaterTest(unittest.TestCase):
             self.run_main()
         os.unlink(self.upd.STATUS_PATH)  # reboot
         self.upd.restart_service = original
-        self.upd._requested = False
+        self.upd._requested = None
         self.assertEqual(self.run_main("--resume"), 0)
-        self.assertIs(self.status()["requested"], True)
+        self.assertEqual(self.status()["requested"], self.number)
 
     def test_resume_waits_for_the_lock(self):
         self.assertTrue(self.run_until_killed(9))

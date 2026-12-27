@@ -152,6 +152,25 @@ class ControlState:
         return base64.urlsafe_b64encode(self.secret).decode("ascii").rstrip("=")
 
 
+def request_update():
+    """Create the request file, or join the request that is still waiting.
+
+    Its time identifies the request. The updater publishes it with the result.
+    """
+    while True:
+        try:
+            descriptor = os.open(REQUEST_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                return "queued", str(os.stat(REQUEST_PATH).st_mtime_ns)
+            except FileNotFoundError:
+                continue  # the updater just took it
+        try:
+            return "accepted", str(os.fstat(descriptor).st_mtime_ns)
+        finally:
+            os.close(descriptor)
+
+
 class TlsContext:
     """TLS settings that pick up a renewed certificate without a restart."""
 
@@ -313,14 +332,11 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authenticated():
                 return
             try:
-                os.close(os.open(REQUEST_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                state = "accepted"
-            except FileExistsError:
-                state = "queued"
+                state, number = request_update()
             except OSError:
                 self._send(503, {"error": "request_failed"})
                 return
-            self._send(202, {"state": state})
+            self._send(202, {"state": state, "request": number})
         else:
             self._send(404, {"error": "not_found"})
 

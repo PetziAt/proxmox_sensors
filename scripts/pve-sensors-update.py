@@ -132,8 +132,8 @@ class UnknownVersion(UpdateError):
     pass
 
 
-# Whether Home Assistant asked for this run or for the update it resumes.
-_requested = False
+# Number of the Home Assistant request behind this run or the update it resumes.
+_requested = None
 
 
 def log(message):
@@ -264,8 +264,8 @@ def write_status(state, **details):
     """Publish the state for the control service. Never fails an update."""
     payload = {"state": state, "updated_at": time.time(), **details}
     if _requested:
-        # Home Assistant must not take the result of another run for its own.
-        payload["requested"] = True
+        # Home Assistant must not take the result of another request for its own.
+        payload["requested"] = _requested
     try:
         atomic_write(STATUS_PATH, json.dumps(payload).encode(), 0o644)
     except OSError as err:
@@ -985,7 +985,7 @@ def resume_pending(pending):
     before the update and the release may be installed again.
     """
     global _requested
-    _requested = _requested or bool(pending.get("requested"))
+    _requested = _requested or pending.get("requested")
     target, entries = pending["target"], pending["files"]
     if pending.get("restored"):
         log(f"{target} failed and was undone, only its rejection is not stored yet")
@@ -1225,17 +1225,22 @@ def take_lock(lock_file, wait_seconds):
 
 
 def consume_request():
-    """True if Home Assistant requested this run. Removed first, otherwise the
-    path unit would start the updater again and again."""
+    """The number of the request if Home Assistant requested this run, else None.
+    Removed first, otherwise the path unit would start the updater again and again.
+
+    The number is the time of the request file, so its content is never read. It
+    only tells Home Assistant which request a published result belongs to.
+    """
     try:
+        number = str(os.lstat(REQUEST_PATH).st_mtime_ns)
         os.unlink(REQUEST_PATH)
     except FileNotFoundError:
-        return False
+        return None
     except OSError as err:
         log(f"Ignoring update request, cannot remove {REQUEST_PATH}: {err}")
-        return False
+        return None
     log("Update requested by Home Assistant")
-    return True
+    return number
 
 
 def main(argv=None):
@@ -1264,7 +1269,8 @@ def main(argv=None):
 
     # An explicit click counts like --force: it works without AUTO_UPDATE and may
     # retry a release that failed before.
-    requested = not (args.check or args.resume or args.install_from) and consume_request()
+    requested = (None if args.check or args.resume or args.install_from
+                 else consume_request())
     _requested = requested
     with open_lock(args.lock_fd) as lock_file:
         if not take_lock(lock_file, LOCK_WAIT_SECONDS if requested or args.resume else 0):
@@ -1278,7 +1284,7 @@ def main(argv=None):
             if args.install_from:
                 result = install_from(args.install_from)
             else:
-                result = run(force=args.force or requested, check_only=args.check,
+                result = run(force=args.force or bool(requested), check_only=args.check,
                              resume_only=args.resume)
         except SourceUnavailable as err:
             if args.check:

@@ -237,9 +237,31 @@ class ServerTest(ControlTestCase):
                          self.control_file("ca.pem").read_text())
 
     def test_update_request(self):
-        self.assertEqual(self.signed("POST", "/update"), (202, {"state": "accepted"}))
+        status, first = self.signed("POST", "/update")
+        self.assertEqual((status, first["state"]), (202, "accepted"))
         self.assertEqual(Path(self.control.REQUEST_PATH).read_bytes(), b"")
-        self.assertEqual(self.signed("POST", "/update"), (202, {"state": "queued"}))
+        number = str(os.stat(self.control.REQUEST_PATH).st_mtime_ns)
+        self.assertEqual(first["request"], number)
+        self.assertEqual(self.signed("POST", "/update"), (202, {"state": "queued", "request": number}))
+        os.unlink(self.control.REQUEST_PATH)  # the updater runs it
+        time.sleep(0.02)
+        second = self.signed("POST", "/update")[1]
+        self.assertEqual(second["state"], "accepted")
+        self.assertGreater(int(second["request"]), int(number))
+
+    def test_request_taken_by_the_updater_meanwhile_is_created_again(self):
+        Path(self.control.REQUEST_PATH).touch()
+        real = os.stat
+
+        def taken(path, *args, **kwargs):
+            if path == self.control.REQUEST_PATH and os.path.lexists(path):
+                os.unlink(path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(self.control.os, "stat", taken):
+            state, number = self.control.request_update()
+        self.assertEqual(state, "accepted")
+        self.assertEqual(number, str(os.stat(self.control.REQUEST_PATH).st_mtime_ns))
 
     def test_update_needs_a_valid_signature(self):
         self.assertEqual(self.call("POST", "/update", headers={"Content-Length": "0"})[0], 401)
