@@ -71,33 +71,40 @@ Only the specified IP addresses will be allowed to access the Hardware Sidecar.
 
 The installer installs `lm-sensors` if it is missing and keeps the existing Sidecar configuration while updating the allowed IP list. SMART still requires `smartmontools` as described above.
 
-### Optional automatic updates
+### Optional updates
 
-The installer asks whether to enable automatic updates. They are **disabled by default**. Rerunning the installer keeps your previous answer as the default.
+The installer asks two questions. Both options are **disabled by default**, and rerunning the installer suggests your previous answers:
 
-When enabled, `pve-sensors-update.timer` runs `/usr/local/sbin/pve-sensors-update` once a day at a random time. The updater:
+- **Automatic updates**: the node checks for a new release once a day at a random time.
+- **Updates from Home Assistant**: adds a Sidecar update entity with an install button to the node device in Home Assistant, see [below](#updates-from-home-assistant).
 
-- installs only the stable version published in the [official release manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-versions.json), and never downgrades. A Sidecar whose version it doesn't recognise (e.g. a development build) is left alone;
-- downloads only from the official repository over HTTPS, pinned to a specific commit, and verifies the file's SHA-256 checksum and version before installing it;
-- keeps `sidecar.conf` and the service's security settings unchanged;
-- restarts the Sidecar and checks that it reports the new version and keeps running for 15 seconds without restarting. If it doesn't, the previous version is restored automatically from `/var/lib/pve-sensors-update/pve-sensors-api.py.bak`;
-- finishes or rolls back an update that was interrupted (e.g. by a reboot) on its next run;
-- never installs a release again that failed on this node (remembered by checksum, also after later successful updates). Every daily run then ends with `1` until the manifest pins a different file, so the problem stays visible. `--force` retries it anyway.
+They need Proxmox VE 8 or PBS 3 or newer (OpenSSL 3). Both are offered as soon as the project has published its first signed release. Until then the installer sets up monitoring only.
 
-The API service never updates itself. The update runs in the separate `pve-sensors-update.service`. To check the running version after an update, the updater queries `GET /health?compat=1` from the node itself. This is the only request the Sidecar accepts from a loopback address (`127.0.0.0/8`) without listing it in `ALLOWED_IPS`. It returns only the version and capabilities and does not read sensors or disks.
+Both use the same updater, `/usr/local/sbin/pve-sensors-update`. It:
+
+- installs only the release described by the [official release manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-update-manifest.json), which must carry a valid signature of the release key, and never downgrades. A Sidecar whose version it doesn't recognise (e.g. a development build) is left alone;
+- verifies the SHA-256 of every file before it changes anything;
+- updates the whole package together: the monitoring API, the updater itself, the optional HTTPS service and their systemd units. Missing or changed files are repaired;
+- keeps `sidecar.conf` and `pve-sensors.service` unchanged;
+- restarts the Sidecar and checks that it reports the new version and keeps running for 15 seconds without restarting. If it doesn't, all files are restored from `/var/lib/pve-sensors-update/backup/`;
+- finishes or undoes an update that was interrupted (e.g. by a reboot) at the next boot or the next run;
+- doesn't install a release again that failed on this node. Every daily run then ends with `1` until a different release is published, so the problem stays visible. `--force` and the button in Home Assistant retry it.
+
+The monitoring API never updates itself. The update runs in the separate `pve-sensors-update.service`, which may write to `/usr/local/bin`, `/usr/local/sbin` and `/etc/systemd/system`. To check the running version after an update, the updater queries `GET /health?compat=1` from the node itself. This is the only request the Sidecar accepts from a loopback address (`127.0.0.0/8`) without listing it in `ALLOWED_IPS`. It returns only the version and capabilities and does not read sensors or disks.
 
 Useful commands:
 
 ```bash
 pve-sensors-update --check   # report the state, change nothing (exit 0 also when an update is available or pending)
 pve-sensors-update --force   # update now, even if disabled; also retries a release that failed before
+pve-sensors-update --resume  # only finish or undo an interrupted update
 journalctl -u pve-sensors-update.service   # update log
 systemctl list-timers pve-sensors-update.timer   # next scheduled run
 ```
 
-Exit codes: `0` up to date, updated, or a non-release build left alone; `1` update aborted (e.g. checksum mismatch, pinned file no longer available) or rolled back; `2` rollback failed (check `pve-sensors.service` manually); `3` temporary problem such as an unreachable release source or an installer run in progress (retried on the next run, not reported as a failure). If the release source stays unreachable for 7 runs in a row, the run ends with `1` so the problem shows up in `systemctl --failed`. `--check` only inspects: its exit `0` means the check worked, not that the Sidecar is up to date. Read its output for that.
+Exit codes: `0` up to date, updated, or a non-release build left alone; `1` update aborted (e.g. invalid signature, checksum mismatch) or rolled back; `2` rollback failed (run the installer to repair the node); `3` temporary problem such as an unreachable release source or an installer run in progress (retried on the next run, not reported as a failure). If the release source stays unreachable for 7 runs in a row, the run ends with `1` so the problem shows up in `systemctl --failed`. `--check` only inspects: its exit `0` means the check worked, not that the Sidecar is up to date. Read its output for that.
 
-The updater keeps its state (backup, rejected releases, an interrupted update) in `/var/lib/pve-sensors-update/`, readable by root only. Rerunning the installer verifies the running Sidecar and then clears a recorded interrupted update.
+The updater keeps its state (backup, rejected releases, an interrupted update) in `/var/lib/pve-sensors-update/`, readable by root only. The installer replaces any installed version, also a development build, a newer version or a release that failed before, and clears an interrupted update.
 
 **Proxy:** systemd services don't read proxy settings from apt or `/etc/environment`. If the node reaches the internet only through a proxy, add it to the update service:
 
@@ -107,9 +114,38 @@ systemctl edit pve-sensors-update.service
 # Environment=https_proxy=http://proxy.example:3128
 ```
 
-To turn automatic updates on or off later, rerun the installer. The updater itself is only updated by rerunning the installer.
+To turn an option on or off later, rerun the installer.
 
-**Trust model:** the pinned URL and its SHA-256 come from the same manifest on the official `main` branch. They protect against tampered downloads and against installing anything that isn't the published release, but not against a compromised repository. If you don't want to trust future releases automatically, leave automatic updates disabled.
+**Trust model:** releases are signed with a private key that is not stored in the repository. The installer saves the matching public key as `/etc/proxmox-sensors/update-public.pem` on its first run. From then on the node accepts only releases signed with that key, even if the repository were compromised. Running the installer itself always means trusting the repository, like any script you run from it. If the project ever announces a new key, delete that file and run the installer again. If you don't want to trust future releases automatically, leave automatic updates disabled.
+
+### Updates from Home Assistant
+
+If you enable this option, the installer starts a second service, `pve-sensors-control.service`, on port 9443 (you can choose another one). It is separate from monitoring on port 9000:
+
+- HTTPS only, with a certificate that is created on the node and renewed automatically;
+- answers only the addresses in `ALLOWED_IPS`, and at least one of them must be IPv4. The service itself listens on IPv4 only;
+- runs without root rights and can only request an update. The updater alone decides what is installed;
+- every request is authenticated with a secret that is exchanged once during pairing.
+
+**Pair Home Assistant:**
+
+1. The installer prints a one-time code that starts with `pes-sidecar://`. It is valid for 10 minutes.
+2. In Home Assistant, open **Settings → Devices & services → Proxmox Extended Sensors**, open the options of the PVE entry of this node and choose **Pair Sidecar updater**. In the options of a CLUSTER entry, also select the node. Make sure it is the node the code comes from.
+3. Paste the code.
+
+The node device then has a **Sidecar update** entity. It shows a running update and, if one failed, the reason. The **Sidecar Update** sensor stays as it is.
+
+```bash
+pve-sensors-control-setup pair     # new one-time code
+pve-sensors-control-setup rotate   # replace the secret; Home Assistant must be paired again
+systemctl status pve-sensors-control.service
+```
+
+- **Entity unavailable** or the address of the node changed: run the installer again if needed, create a new code and choose **Renew Sidecar pairing** in the options.
+- **Node reinstalled:** choose **Remove Sidecar pairing** first, then pair it again.
+- **Stop using it:** remove the pairing in Home Assistant and rerun the installer with `n`.
+
+PBS nodes can use automatic updates, but have no update entity in Home Assistant.
 
 ### Optional SMART scan settings
 
@@ -163,7 +199,7 @@ python3 /usr/local/bin/pve-sensors-api.py --version
 The service should be shown as `active (running)`.
 The version command prints the Sidecar's own version without starting the service or reading disks. Check the **Sidecar Status** sensor's version and compatibility attributes in Home Assistant after an update.
 
-Each PVE node also has a **Sidecar Update** sensor in the Sensors section of its existing node device, beside Sidecar Status. Its state is **No** or **Yes**, with installed and latest stable versions as attributes. It compares the installed version with the latest stable Sidecar version in the [official release manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-versions.json), using the locally known stable version as a fallback when the manifest is unavailable. The last valid remote version is retained if the manifest becomes unavailable. An unversioned Sidecar is shown as **Legacy** and reports **Yes** when a stable reference is known. A newer installed version never offers a downgrade. Availability is unknown only when the installed Sidecar version cannot be determined. Run the installer above manually to update a node. Compatibility warnings remain in Home Assistant Repairs independently of update availability.
+Each PVE node also has a **Sidecar Update** sensor in the Sensors section of its existing node device, beside Sidecar Status. Its state is **No** or **Yes**, with installed and latest stable versions as attributes. It compares the installed version with the latest stable Sidecar version in the [official release manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-versions.json), using the locally known stable version as a fallback when the manifest is unavailable. The last valid remote version is retained if the manifest becomes unavailable. An unversioned Sidecar is shown as **Legacy** and reports **Yes** when a stable reference is known. A newer installed version never offers a downgrade. Availability is unknown only when the installed Sidecar version cannot be determined. To update a node, run the installer above or use one of the [optional updates](#optional-updates). Compatibility warnings remain in Home Assistant Repairs independently of update availability.
 ---
 
 ## 6. What V5 does when the sidecar fails

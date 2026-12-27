@@ -40,7 +40,7 @@ Die PBS-Wartungsaktionen umfassen:
 Von Home Assistant gestartete Aktionen werden mit der exakten UPID der PBS-Aufgabe korreliert, sodass ihr tatsächlicher Status vom Start bis zum Abschluss verfolgt werden kann.
 
 ### 🧩 Multi-PBS und ❤️ Sidecar Status
-Mehrere PBS-Server erhalten persistente Identitäten. Pro PVE-Knoten fasst **Sidecar Status** den Zustand von Memory, Mounts, Sensors und SMART zusammen.
+Mehrere PBS-Server erhalten persistente Identitäten. Pro PVE-Knoten fasst **Sidecar Status** den Zustand von Memory, Mounts, Sensors und SMART zusammen. Der Sidecar lässt sich mit dem Installer oder über [optionale Updates](01-install-sensors.md#optionale-updates) aktualisieren, auch aus Home Assistant.
 
 ### 📊 Neue Prozent-Sensoren
 V5 ergänzt CT-Speicher %, CT-Datenträger % und VM-Speicher %. VM-Datenträger % wird mangels ausreichend zuverlässiger Quelldaten bewusst nicht angeboten.
