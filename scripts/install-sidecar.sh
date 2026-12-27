@@ -342,6 +342,7 @@ remove_recovery() {
 }
 
 undo_installation() {
+  trap '' HUP INT TERM
   trap cleanup EXIT
   set +e
   echo "Restoring the previous configuration..." >&2
@@ -402,6 +403,9 @@ systemctl enable pve-sensors.service >/dev/null
 
 if ((SIGNED)); then
   if [[ ! -e "${KEY_PATH}" ]]; then replace_file "${KEY_PATH}" "${STAGE}/key.pem" 0644; fi
+  # A signal must not undo files here while the updater still installs others.
+  # The updater ignores these signals as well and finishes or rolls back.
+  trap '' HUP INT TERM
   prepare_recovery
   echo "Installing and verifying the Sidecar..."
   # The updater of the new release installs all files, checks the running
@@ -462,6 +466,7 @@ else
 fi
 # From here on the Sidecar runs. Problems with the options do not undo it.
 trap cleanup EXIT
+trap - HUP INT TERM
 
 SIDECAR_VERSION="$(python3 "${SIDECAR_PATH}" --version)"
 CONTROL_OK=1
