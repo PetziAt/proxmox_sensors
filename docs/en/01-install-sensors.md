@@ -87,7 +87,7 @@ Both use the same updater, `/usr/local/sbin/pve-sensors-update`. It:
 - updates the whole package together: the monitoring API, the updater itself, the optional HTTPS service and their systemd units. Missing or changed files are repaired;
 - keeps `sidecar.conf` and `pve-sensors.service` unchanged;
 - restarts the Sidecar and checks that it reports the new version and keeps running for 15 seconds without restarting. If it doesn't, all files are restored from `/var/lib/pve-sensors-update/backup/`;
-- finishes or undoes an update that was interrupted (e.g. by a reboot) at the next boot or the next run;
+- finishes or undoes an update that was interrupted (e.g. by a reboot) at the next boot or the next run, including the first installation;
 - doesn't install a release again that failed on this node. Every daily run then ends with `1` until a different release is published, so the problem stays visible. `--force` and the button in Home Assistant retry it.
 
 The monitoring API never updates itself. The update runs in the separate `pve-sensors-update.service`, which may write to `/usr/local/bin`, `/usr/local/sbin` and `/etc/systemd/system`. To check the running version after an update, the updater queries `GET /health?compat=1` from the node itself. This is the only request the Sidecar accepts from a loopback address (`127.0.0.0/8`) without listing it in `ALLOWED_IPS`. It returns only the version and capabilities and does not read sensors or disks.
