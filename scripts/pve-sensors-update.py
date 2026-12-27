@@ -4,8 +4,9 @@
 Installed as /usr/local/sbin/pve-sensors-update and run by
 pve-sensors-update.service (triggered by pve-sensors-update.timer).
 
-Only installs the stable version published in the official release manifest,
-from a commit-pinned URL of the official repository, verified by SHA-256.
+Only installs the stable release described by the official manifest. The manifest
+must carry a valid Ed25519 signature of the release key installed on this node;
+files are downloaded from the signed commit and verified by SHA-256.
 Never downgrades. Rolls back if the restarted service does not stay up and
 report the expected version on GET /health?compat=1 (loopback only).
 
@@ -31,6 +32,8 @@ import urllib.error
 import urllib.request
 
 CONFIG_PATH = "/etc/proxmox-sensors/sidecar.conf"
+# Trust anchor for release manifests, installed by install-sidecar.sh.
+PUBLIC_KEY_PATH = "/etc/proxmox-sensors/update-public.pem"
 SIDECAR_PATH = "/usr/local/bin/pve-sensors-api.py"
 STATE_DIR = "/var/lib/pve-sensors-update"
 BACKUP_PATH = os.path.join(STATE_DIR, "pve-sensors-api.py.bak")
@@ -44,29 +47,34 @@ SERVICE = "pve-sensors.service"
 LOCK_PATH = "/run/pve-sensors-update.lock"
 TEMP_PREFIX = ".pve-sensors-api."
 
-MANIFEST_URL = (
-    "https://raw.githubusercontent.com/Javisen/proxmox_sensors/"
-    "main/scripts/sidecar-versions.json"
-)
-# Downloads are restricted to the official repository, pinned to a full commit SHA.
-SIDECAR_URL_RE = re.compile(
-    r"https://raw\.githubusercontent\.com/Javisen/proxmox_sensors/"
-    r"[0-9a-f]{40}/scripts/pve-sensors-api\.py"
-)
-VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+REPO_RAW_URL = "https://raw.githubusercontent.com/Javisen/proxmox_sensors/"
+MANIFEST_URL = REPO_RAW_URL + "main/scripts/sidecar-update-manifest.json"
+SIGNATURE_URL = MANIFEST_URL + ".sig"
+MANIFEST_SCHEMA = 2
+API_FILE = "pve-sensors-api.py"
+UPDATER_FILE = "pve-sensors-update.py"
+REQUIRED_FILES = (API_FILE, UPDATER_FILE)
+# Names a release may contain. pve-sensors.service is deliberately not among
+# them: the monitoring unit belongs to the administrator.
+PACKAGE_NAME_RE = re.compile(r"pve-sensors(?:-[a-z0-9]+)+\.(?:py|service|timer|path)")
+REVISION_RE = re.compile(r"[0-9a-f]{40}")
+VERSION_RE = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 LOOPBACK_HEALTH_PATH = "/health?compat=1"
 
 HEALTH_URL = "http://127.0.0.1:9000" + LOOPBACK_HEALTH_PATH
 START_TIMEOUT_SECONDS = 30
 STABILITY_SECONDS = 15
-MANIFEST_MAX_BYTES = 4096
+MANIFEST_MAX_BYTES = 8192
+HEALTH_MAX_BYTES = 4096
+SIGNATURE_BYTES = 64
 SIDECAR_MAX_BYTES = 2 * 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 15
 # After this many consecutive temporary failures (one per day with the timer),
 # a persistent problem such as a missing proxy is reported as a failure.
 RETRY_LIMIT = 7
 SYSTEMCTL_TIMEOUT_SECONDS = 60
+OPENSSL_TIMEOUT_SECONDS = 15
 # Stopping a service can take up to its TimeoutStopSec (90 s by default).
 RESTART_TIMEOUT_SECONDS = 150
 # Rejected releases kept per node (oldest dropped first).
@@ -383,38 +391,99 @@ def fetch(url, max_bytes):
     return data
 
 
-def load_manifest(raw):
-    """Validate the manifest. Returns None if it has no 'sidecar' object."""
+# --- signed release manifest --------------------------------------------------
+
+
+def check_public_key(path):
+    """The trust anchor must be a regular file that only root can change."""
     try:
-        payload = json.loads(raw)
-    except (ValueError, UnicodeError) as err:
+        info = os.lstat(path)
+    except OSError as err:
+        raise UpdateError(
+            f"No release key at {path} ({err}). Run the Sidecar installer again") from err
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise UpdateError(f"Unsafe release key {path}: must be a regular file, "
+                          "owned by root and not writable by others")
+
+
+def verify_signature(manifest, signature, key_path):
+    """Verify the Ed25519 signature over the exact manifest bytes."""
+    if len(signature) != SIGNATURE_BYTES:
+        raise UpdateError(f"Manifest signature must be {SIGNATURE_BYTES} bytes")
+    with tempfile.TemporaryDirectory(prefix="pve-sensors-verify-") as directory:
+        manifest_path = os.path.join(directory, "manifest")
+        signature_path = os.path.join(directory, "signature")
+        for path, data in ((manifest_path, manifest), (signature_path, signature)):
+            with open(path, "wb") as handle:
+                handle.write(data)
+        try:
+            result = subprocess.run(
+                ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", key_path,
+                 "-in", manifest_path, "-sigfile", signature_path],
+                check=False, capture_output=True, text=True, timeout=OPENSSL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as err:
+            raise UpdateError(f"Cannot verify the manifest signature: {err}") from err
+    if result.returncode != 0:
+        # Right after a release, the CDN can serve manifest and signature of
+        # different releases for a few minutes. The next run then succeeds.
+        raise UpdateError("Manifest signature is not valid for the release key of this node "
+                          f"(openssl: {(result.stderr or result.stdout).strip()[:200]})")
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def parse_manifest(raw):
+    """Validate a manifest whose signature was already verified."""
+    try:
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except ValueError as err:
         raise UpdateError(f"Invalid manifest JSON: {err}") from err
     if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int \
-            or payload["schema_version"] != 1:
-        raise UpdateError("Unsupported manifest schema")
-    latest = payload.get("latest_stable")
-    if not isinstance(latest, str) or not VERSION_RE.fullmatch(latest):
-        raise UpdateError("Invalid latest_stable in manifest")
-    sidecar = payload.get("sidecar")
-    if sidecar is None:
-        return None
-    if not isinstance(sidecar, dict):
-        raise UpdateError("Invalid sidecar object in manifest")
-    url = sidecar.get("url")
-    sha256 = sidecar.get("sha256")
-    if not isinstance(url, str) or not SIDECAR_URL_RE.fullmatch(url):
-        raise UpdateError(f"Sidecar URL not allowed: {url!r}")
-    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
-        raise UpdateError("Invalid sidecar sha256 in manifest")
-    return {"version": latest, "url": url, "sha256": sha256}
+            or payload["schema_version"] != MANIFEST_SCHEMA:
+        raise UpdateError("Unsupported manifest schema, run the Sidecar installer again")
+    if set(payload) != {"schema_version", "version", "revision", "files"}:
+        raise UpdateError("Unexpected fields in manifest")
+    version, revision, files = payload["version"], payload["revision"], payload["files"]
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise UpdateError("Invalid version in manifest")
+    if not isinstance(revision, str) or not REVISION_RE.fullmatch(revision):
+        raise UpdateError("Invalid revision in manifest")
+    if not isinstance(files, dict):
+        raise UpdateError("Invalid files in manifest")
+    for name, digest in files.items():
+        if not PACKAGE_NAME_RE.fullmatch(name):
+            raise UpdateError(f"File not allowed in a release: {name!r}")
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise UpdateError(f"Invalid SHA-256 for {name} in manifest")
+    missing = [name for name in REQUIRED_FILES if name not in files]
+    if missing:
+        raise UpdateError(f"Manifest lacks {', '.join(missing)}")
+    return {"version": version, "revision": revision, "files": files}
+
+
+def fetch_release():
+    check_public_key(PUBLIC_KEY_PATH)
+    manifest = fetch(MANIFEST_URL, MANIFEST_MAX_BYTES)
+    signature = fetch(SIGNATURE_URL, SIGNATURE_BYTES)
+    verify_signature(manifest, signature, PUBLIC_KEY_PATH)
+    return parse_manifest(manifest)
+
+
+def file_url(release, name):
+    return f"{REPO_RAW_URL}{release['revision']}/scripts/{name}"
 
 
 def verify_download(data, release):
+    expected = release["files"][API_FILE]
     digest = hashlib.sha256(data).hexdigest()
-    if digest != release["sha256"]:
-        raise UpdateError(
-            f"SHA-256 mismatch: expected {release['sha256']}, got {digest}"
-        )
+    if digest != expected:
+        raise UpdateError(f"SHA-256 mismatch: expected {expected}, got {digest}")
     try:
         version, has_loopback = inspect_source(data.decode("utf-8"))
     except UnicodeError as err:
@@ -474,10 +543,10 @@ def running_version():
         with _LOCAL_OPENER.open(HEALTH_URL, timeout=3) as response:
             if response.status != 200:
                 return None
-            body = response.read(MANIFEST_MAX_BYTES + 1)
+            body = response.read(HEALTH_MAX_BYTES + 1)
     except (urllib.error.URLError, http.client.HTTPException, OSError):
         return None
-    if len(body) > MANIFEST_MAX_BYTES:
+    if len(body) > HEALTH_MAX_BYTES:
         return None
     try:
         payload = json.loads(body)
@@ -612,7 +681,7 @@ def install(data, release, previous, previous_loopback):
     atomic_write(BACKUP_PATH, read_file(SIDECAR_PATH), 0o600)
     pending = {
         "target": release["version"],
-        "sha256": release["sha256"],
+        "sha256": release["files"][API_FILE],
         "previous": previous,
         "previous_loopback": previous_loopback,
         "mode": mode,
@@ -646,10 +715,7 @@ def run(force=False, check_only=False):
         log("AUTO_UPDATE is not enabled in sidecar.conf, nothing to do")
         return EXIT_OK
 
-    release = load_manifest(fetch(MANIFEST_URL, MANIFEST_MAX_BYTES))
-    if release is None:
-        log("Manifest has no pinned Sidecar release, nothing to do")
-        return EXIT_OK
+    release = fetch_release()
 
     try:
         previous, previous_loopback = inspect_file(SIDECAR_PATH)
@@ -661,9 +727,9 @@ def run(force=False, check_only=False):
         return EXIT_OK
 
     log(f"Update available: {previous or 'Legacy'} -> {release['version']}")
-    if is_rejected(release["sha256"]):
+    if is_rejected(release["files"][API_FILE]):
         log(f"Release {release['version']} failed verification on this node before "
-            "and is not installed again until the manifest pins a different file "
+            "and is not installed again until a different file is released "
             "(--force overrides)")
         if check_only:
             return EXIT_OK
@@ -672,7 +738,7 @@ def run(force=False, check_only=False):
     if check_only:
         return EXIT_OK
 
-    data = fetch(release["url"], SIDECAR_MAX_BYTES)
+    data = fetch(file_url(release, API_FILE), SIDECAR_MAX_BYTES)
     verify_download(data, release)
     return install(data, release, previous, previous_loopback)
 

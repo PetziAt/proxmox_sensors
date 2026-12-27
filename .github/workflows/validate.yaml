@@ -38,13 +38,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # full history incl. origin/main: the pinned commit is read with
+          # full history incl. origin/main: the released commit is read with
           # `git show` and must be an ancestor of origin/main
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Validate pinned Sidecar release
+      - name: Validate signed Sidecar release
         run: python3 scripts/sidecar-manifest.py check
 
   sidecar-tests:
