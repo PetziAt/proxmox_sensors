@@ -8,6 +8,7 @@ whose status file the tests write.
 """
 
 import asyncio
+from datetime import timedelta
 import importlib.util
 import json
 import os
@@ -398,6 +399,46 @@ async def test_result_of_another_run_does_not_end_the_installation(hass, node):
         await install(hass, entity)
     await task
     assert error.value.translation_placeholders == {"reason": "no space"}
+
+
+@pytest.mark.asyncio
+async def test_end_of_an_update_started_elsewhere_is_shown_soon(hass, node):
+    entry = await add_entry(hass)
+    node.status("installing")
+    with patch.object(update, "BUSY_POLL_INTERVAL", timedelta(seconds=0.05)):
+        await pair(hass, entry, node)
+        entity = update_entity(hass, node)
+        assert hass.states.get(entity.entity_id).attributes["in_progress"] is True
+        hass.versions.installed = "1.3.0"
+        node.status("installed", version="1.3.0")
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if hass.states.get(entity.entity_id).state == "off":
+                break
+    state = hass.states.get(entity.entity_id)
+    assert state.state == "off" and state.attributes["in_progress"] is False
+    with patch.object(entity.client, "async_status") as status:  # and then it is quiet again
+        await asyncio.sleep(0.2)
+    status.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_old_result_is_ignored_if_the_clock_of_the_node_was_set_back(hass, node):
+    entry = await add_entry(hass)
+    node.status("installed", age=60, requested=str(2 * time.time_ns()))
+    await pair(hass, entry, node)
+    entity = update_entity(hass, node)
+
+    async def runs():
+        while not node.request.exists():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        await act_as_updater(node, ("checking", {}), ("failed", {"reason": "no space"}))
+
+    task = asyncio.create_task(runs())
+    with pytest.raises(HomeAssistantError):
+        await install(hass, entity)
+    await task
 
 
 @pytest.mark.asyncio
