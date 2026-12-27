@@ -6,6 +6,11 @@ set -euo pipefail
 REPO_RAW="https://raw.githubusercontent.com/Javisen/proxmox_sensors"
 SIDECAR_PATH="/usr/local/bin/pve-sensors-api.py"
 CONTROL_SETUP_PATH="/usr/local/sbin/pve-sensors-control-setup"
+UPDATER_PATH="/usr/local/sbin/pve-sensors-update"
+RECOVER_UNIT="pve-sensors-update-recover.service"
+RECOVER_PATH="/etc/systemd/system/pve-sensors-update-recover.service"
+# Exists while an update is unfinished.
+PENDING_PATH="/var/lib/pve-sensors-update/pending"
 CONFIG_DIR="/etc/proxmox-sensors"
 CONFIG_PATH="${CONFIG_DIR}/sidecar.conf"
 # Trust anchor for every later update.
@@ -287,20 +292,24 @@ fi
 # Keep the current configuration and unit to restore them if anything fails.
 SAVED="${STAGE}/saved"
 mkdir -- "${SAVED}"
-# Replaces $1 with stdin in one step. A power loss leaves the old or the new
-# file, never a truncated one. Each of these files works with the old Sidecar too.
+# Replaces $1 with a copy of $2 in one step. A power loss leaves the old or the
+# new file, never a truncated one. Each of these files works with the old Sidecar
+# too. $3 = mode, without it owner and mode of $2 are kept.
 replace_file() {
-  local temporary
-  temporary="$(mktemp "$(dirname "$1")/.pve-sensors-tmp.XXXXXX")"
-  cat >"${temporary}"
-  chmod 0644 "${temporary}"
-  sync -- "${temporary}"
-  mv -f -- "${temporary}" "$1"
+  local temporary directory
+  directory="$(dirname "$1")"
+  temporary="$(mktemp "${directory}/.pve-sensors-tmp.XXXXXX")" || return
+  if [[ -n "${3:-}" ]]; then
+    cat -- "$2" >"${temporary}" && chmod "$3" "${temporary}" || return
+  else
+    cp -p -- "$2" "${temporary}" || return
+  fi
+  sync -- "${temporary}" && mv -f -- "${temporary}" "$1" && sync -- "${directory}"
 }
 save_file() { if [[ -e "$1" ]]; then cp -p -- "$1" "${SAVED}/$(basename "$1")"; fi; }
 restore_file() {
   if [[ -e "${SAVED}/$(basename "$1")" ]]; then
-    cp -p -- "${SAVED}/$(basename "$1")" "$1.pve-sensors-tmp" && mv -f -- "$1.pve-sensors-tmp" "$1"
+    replace_file "$1" "${SAVED}/$(basename "$1")"
   else
     rm -f -- "$1"
   fi
@@ -309,6 +318,29 @@ save_file "${CONFIG_PATH}"
 save_file "${SERVICE_PATH}"
 save_file "${KEY_PATH}"
 
+# The first installation has no updater yet that could undo it after a power loss.
+# So put the updater and its boot unit in place before any other file changes.
+ADDED=()
+prepare_recovery() {
+  if [[ ! -e "${UPDATER_PATH}" ]]; then
+    ADDED+=("${UPDATER_PATH}")
+    replace_file "${UPDATER_PATH}" "${STAGE}/pve-sensors-update.py" 0755
+  fi
+  if [[ ! -e "${RECOVER_PATH}" ]]; then
+    ADDED+=("${RECOVER_PATH}")
+    replace_file "${RECOVER_PATH}" "${STAGE}/${RECOVER_UNIT}" 0644
+  fi
+  systemctl daemon-reload
+  # Does nothing without an interrupted update.
+  systemctl enable "${RECOVER_UNIT}" >/dev/null
+}
+remove_recovery() {
+  # Still needed if the update could not be undone.
+  if ((${#ADDED[@]} == 0)) || [[ -e "${PENDING_PATH}" ]]; then return; fi
+  systemctl disable "${RECOVER_UNIT}" >/dev/null 2>&1 || true
+  rm -f -- "${ADDED[@]}"
+}
+
 undo_installation() {
   trap cleanup EXIT
   set +e
@@ -316,6 +348,7 @@ undo_installation() {
   restore_file "${CONFIG_PATH}"
   restore_file "${SERVICE_PATH}"
   restore_file "${KEY_PATH}"
+  remove_recovery
   if [[ -e "${SERVICE_PATH}" ]]; then
     systemctl daemon-reload || true
     systemctl restart pve-sensors.service || true
@@ -341,9 +374,9 @@ lines.extend(f"{key}={value}" for key, value in values.items())
 sys.stdout.reconfigure(encoding="utf-8")
 print("\n".join(lines))
 PY
-replace_file "${CONFIG_PATH}" <"${STAGE}/sidecar.conf"
+replace_file "${CONFIG_PATH}" "${STAGE}/sidecar.conf" 0644
 
-replace_file "${SERVICE_PATH}" <<'EOF'
+cat >"${STAGE}/pve-sensors.service" <<'EOF'
 [Unit]
 Description=PVE Sensors API
 After=network-online.target
@@ -362,12 +395,14 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 EOF
+replace_file "${SERVICE_PATH}" "${STAGE}/pve-sensors.service" 0644
 
 systemctl daemon-reload
 systemctl enable pve-sensors.service >/dev/null
 
 if ((SIGNED)); then
-  if [[ ! -e "${KEY_PATH}" ]]; then replace_file "${KEY_PATH}" <"${STAGE}/key.pem"; fi
+  if [[ ! -e "${KEY_PATH}" ]]; then replace_file "${KEY_PATH}" "${STAGE}/key.pem" 0644; fi
+  prepare_recovery
   echo "Installing and verifying the Sidecar..."
   # The updater of the new release installs all files, checks the running
   # service and rolls everything back if it does not work.
@@ -430,14 +465,13 @@ trap cleanup EXIT
 
 SIDECAR_VERSION="$(python3 "${SIDECAR_PATH}" --version)"
 CONTROL_OK=1
+STILL_ON=()
 if ((SIGNED)); then
   if [[ "${AUTO_UPDATE}" == "true" ]]; then
     systemctl enable --now pve-sensors-update.timer >/dev/null
   else
     systemctl disable --now pve-sensors-update.timer >/dev/null 2>&1 || true
   fi
-  # Harmless without an interrupted update, needed after one.
-  systemctl enable pve-sensors-update-recover.service >/dev/null
 
   enable_remote_updates() {
     if ! getent passwd "${CONTROL_USER}" >/dev/null; then
@@ -457,6 +491,12 @@ if ((SIGNED)); then
   fi
   if [[ "${REMOTE_UPDATE}" != "true" || ${CONTROL_OK} -eq 0 ]]; then
     systemctl disable --now "${CONTROL_UNITS[@]}" >/dev/null 2>&1 || true
+    # Never report this as off while the node still takes requests.
+    for unit in "${CONTROL_UNITS[@]}"; do
+      if systemctl is-active --quiet "${unit}" || systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
+        STILL_ON+=("${unit}")
+      fi
+    done
   fi
 fi
 
@@ -468,6 +508,10 @@ echo "Sidecar version: ${SIDECAR_VERSION}"
 if ((SIGNED)); then
   echo "Automatic updates: ${AUTO_UPDATE}"
   echo "Updates from Home Assistant: ${REMOTE_UPDATE}"
+fi
+if ((${#STILL_ON[@]})); then
+  echo
+  fail "updates from Home Assistant could not be turned off. Run: systemctl disable --now ${STILL_ON[*]}"
 fi
 if ((CONTROL_OK == 0)); then
   echo
