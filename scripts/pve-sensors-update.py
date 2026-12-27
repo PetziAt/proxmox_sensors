@@ -30,6 +30,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -347,9 +348,9 @@ def _read_rejected():
     return [e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)]
 
 
-def mark_rejected(release_id, version):
+def mark_rejected(release_id, version, transaction=None):
     entries = [e for e in _read_rejected() if e["id"] != release_id]
-    entries.append({"id": release_id, "version": version})
+    entries.append({"id": release_id, "version": version, "transaction": transaction})
     write_state(REJECTED_PATH, {"rejected": entries[-REJECTED_KEEP:]})
 
 
@@ -367,11 +368,40 @@ def unmark_rejected(release_id):
 def record_rejection(pending):
     """Remember outside the journal that this release failed. False if that failed."""
     try:
-        mark_rejected(pending["id"], pending["target"])
+        mark_rejected(pending["id"], pending["target"], pending.get("transaction"))
         return True
     except (OSError, UpdateError) as err:
         log(f"Could not mark {pending['target']} as rejected: {err}")
         return False
+
+
+def begin_verification(pending):
+    """Note in the journal that the new release is about to be started.
+
+    From here on a failed check is known even if nothing can be written any more:
+    only a rollback puts old files back. Without this note, do not start it.
+    """
+    if not pending.get("verifying"):
+        pending["verifying"] = True
+        write_pending(pending)
+
+
+def verification_failed(pending, installed):
+    """Whether this update failed its check before it was interrupted. INSTALLED
+    are the digests of the journal's files on disk."""
+    if pending.get("rejected"):
+        return True
+    transaction = pending.get("transaction")
+    try:
+        # An older rejection of the same release does not count: --force retries it.
+        if transaction and any(e.get("transaction") == transaction for e in _read_rejected()):
+            return True
+    except UpdateError as err:
+        log(str(err))
+    # The updater itself is replaced after the check and says nothing about it.
+    return bool(pending.get("verifying")) and any(
+        digest != entry["new"] for entry, digest in zip(pending["files"], installed)
+        if entry["name"] != UPDATER_FILE)
 
 
 def is_rejected(release_id):
@@ -710,6 +740,19 @@ def service_active(service=None):
     return systemctl("is-active", "--quiet", service or SERVICE).returncode == 0
 
 
+def active_units(entries):
+    """Names of the timers and path units among ENTRIES that run now."""
+    active = []
+    for name in (entry["name"] for entry in entries):
+        if name.endswith((".timer", ".path")):
+            code = systemctl("is-active", "--quiet", name).returncode
+            if code not in (0, 3, 4):  # 3: inactive or failed, 4: no such unit
+                raise UpdateError(f"Cannot read the state of {name}")
+            if code == 0:
+                active.append(name)
+    return active
+
+
 def control_answers():
     """One request to the control service through its TLS certificate. Loopback is
     not in its allowlist, so 403 is the expected answer."""
@@ -765,21 +808,19 @@ def activate(pending):
     still has to be restarted when e.g. daemon-reload timed out.
     """
     success = True
-    units = [entry for entry in pending["files"] if is_unit(entry["name"])]
-    if units:
+    if any(is_unit(entry["name"]) for entry in pending["files"]):
         result = systemctl("daemon-reload")
         if result.returncode != 0:
             log(f"systemctl daemon-reload failed: {result.stderr.strip()}")
             success = False
         # Running timers and path units keep their old settings until restarted.
-        # try-restart leaves units alone that the administrator did not enable.
-        for entry in units:
-            # A rollback removes units that the release added.
-            if entry["name"].endswith((".timer", ".path")) and os.path.exists(entry["path"]):
-                result = systemctl("try-restart", entry["name"])
-                if result.returncode != 0:
-                    log(f"systemctl try-restart {entry['name']} failed: {result.stderr.strip()}")
-                    success = False
+        # Only units that ran before the update. Not try-restart: a unit that the
+        # new release could not start is inactive, but has to run after a rollback.
+        for name in pending.get("active", []):
+            result = systemctl("restart", name)
+            if result.returncode != 0:
+                log(f"systemctl restart {name} failed: {result.stderr.strip()}")
+                success = False
     if not restart_service():
         success = False
     if pending.get("control"):
@@ -883,6 +924,12 @@ def rollback(pending, reject=True):
                 log(f"Could not update the journal: {err}")
             # Stored outside the journal as well, so it survives the rollback.
             recorded = record_rejection(pending)
+        elif pending.pop("verifying", False):
+            # Old files must not look like a failed check, see begin_verification().
+            try:
+                write_pending(pending)
+            except OSError as err:
+                log(f"Could not update the journal: {err}")
         restore_files(pending)
         if pending.get("fresh"):
             # First installation: there is nothing to go back to.
@@ -955,17 +1002,24 @@ def resume_pending(pending):
             f"a complete release, backups are in {backup_directory(pending)}")
         write_status("rollback_failed", target=target, reason=reason[:300])
         return EXIT_ROLLBACK_FAILED, False
-    if pending.get("rejected"):
+    if verification_failed(pending, installed):
         log(f"{target} already failed verification")
         return rollback(pending), False
     if all(digest == entry["new"] for entry, digest in zip(entries, installed)):
         try:
-            if activate(pending) and verify_release(target, True, bool(pending.get("control"))):
-                return finish_update(pending, f"Interrupted update to {target} verified"), False
-        except Exception as err:  # noqa: BLE001 - fall back to rollback
-            log(f"Verification of {target} failed: {err}")
-        return rollback(pending), False
-    # Only some files were replaced: the release was never verified, undo it.
+            begin_verification(pending)
+        except OSError as err:
+            log(f"Cannot verify {target}: {err}")
+        else:
+            try:
+                if activate(pending) and verify_release(
+                        target, True, bool(pending.get("control"))):
+                    return finish_update(
+                        pending, f"Interrupted update to {target} verified"), False
+            except Exception as err:  # noqa: BLE001 - fall back to rollback
+                log(f"Verification of {target} failed: {err}")
+            return rollback(pending), False
+    # The release was not fully installed or cannot be verified, undo it.
     result = rollback(pending, reject=False)
     if result != EXIT_FAILED:
         return result, False
@@ -983,6 +1037,7 @@ def install(release, contents, changes, previous, previous_loopback, fresh=False
     pending = {
         "backup": create_backups(changes, keep_existing=bool(superseded) or keep_backups),
         "journal": JOURNAL_VERSION,
+        "transaction": secrets.token_hex(16),
         "target": release["version"],
         "id": package_id(release),
         "previous": previous,
@@ -992,6 +1047,7 @@ def install(release, contents, changes, previous, previous_loopback, fresh=False
         "superseded": superseded,
         # Only require the control service to run afterwards if it did before.
         "control": control_ready(),
+        "active": active_units(changes),
         "files": changes,
     }
     write_status("installing", version=previous, target=release["version"])
@@ -1002,6 +1058,7 @@ def install(release, contents, changes, previous, previous_loopback, fresh=False
     others = [entry for entry in changes if entry["name"] != UPDATER_FILE]
     try:
         install_files(others, contents)
+        begin_verification(pending)
     except Exception as err:  # noqa: BLE001
         # E.g. disk full: says nothing about the release, so do not reject it.
         log(f"Cannot install files: {err}")
