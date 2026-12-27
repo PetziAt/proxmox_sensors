@@ -140,7 +140,10 @@ def log(message):
     try:
         print(message, flush=True)
     except OSError:
-        pass  # e.g. the terminal of the installer is gone, no reason to stop halfway
+        # E.g. the terminal of the installer is gone, no reason to stop halfway. Python
+        # writes the rest again at exit, and failing there would change the exit code.
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), 1)
 
 
 # --- configuration ----------------------------------------------------------
@@ -799,6 +802,12 @@ def service_restarts():
     return int(value) if result.returncode == 0 and value.isdigit() else None
 
 
+def shutting_down():
+    """While the node shuts down, systemd stops services and refuses to start them.
+    A check that fails then says nothing about the release."""
+    return systemctl("is-system-running").stdout.strip() == "stopping"
+
+
 def restart_service():
     """Restart the service. Returns False (and logs why) if systemctl fails.
 
@@ -1039,7 +1048,7 @@ def resume_pending(pending):
                         pending, f"Interrupted update to {target} verified"), False
             except Exception as err:  # noqa: BLE001 - fall back to rollback
                 log(f"Verification of {target} failed: {err}")
-            return rollback(pending), False
+            return rollback(pending, reject=not shutting_down()), False
     # The release was not fully installed or cannot be verified, undo it.
     result = rollback(pending, reject=False)
     if result != EXIT_FAILED:
@@ -1094,7 +1103,7 @@ def install(release, contents, changes, previous, previous_loopback, fresh=False
     if not verified:
         log("Update failed verification")
         # Without changed files (installer rerun), the release is not to blame.
-        return rollback(pending, reject=bool(changes))
+        return rollback(pending, reject=bool(changes) and not shutting_down())
     try:
         if updater:
             # Undoing the update from here on says nothing about the release.
@@ -1193,7 +1202,11 @@ def install_from(directory):
     except UpdateError as err:
         # Every daily run would fail on it. The damaged list is kept for a look.
         log(f"{err}, starting a new list")
-        os.replace(REJECTED_PATH, REJECTED_PATH + ".damaged")
+        _remove(REJECTED_PATH + ".damaged")
+        os.link(REJECTED_PATH, REJECTED_PATH + ".damaged")
+        # This release may have been on it. Installing it now removes it again.
+        write_state(REJECTED_PATH, {"rejected": [
+            {"id": package_id(release), "version": release["version"], "transaction": None}]})
 
     # The old journal stays until the new one replaces it.
     unresolved, unreadable = None, False

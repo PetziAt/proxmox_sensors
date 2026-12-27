@@ -140,6 +140,7 @@ class UpdaterTest(unittest.TestCase):
         # service model: behaviour per version on disk
         self.behaviour = {}  # version -> "ok" | "wrong_version" | "dead" | "crash_later"
         self.active = True
+        self.system_state = "running"
         self.reported = "1.2.0"
         self.restarts = 0
         self.restart_calls = 0
@@ -191,6 +192,8 @@ class UpdaterTest(unittest.TestCase):
         self.systemctl_calls.append(args)
         if args in self.failing_systemctl:
             return subprocess.CompletedProcess(args, 1, "", "failed")
+        if args == ("is-system-running",):
+            return subprocess.CompletedProcess(args, 0, self.system_state + "\n", "")
         unit = args[-1]
         if unit.endswith((".timer", ".path")):
             if args[0] == "is-active":
@@ -1024,6 +1027,61 @@ class UpdaterTest(unittest.TestCase):
             self.offer("1.4.0")
             self.assertEqual(self.run_main(), 0 if run == "installer" else 1)
 
+    def test_release_from_a_damaged_list_does_not_come_back_by_itself(self):
+        self.behaviour["1.3.0"] = "dead"
+        self.assertEqual(self.upd.run(), 1)
+        Path(self.upd.REJECTED_PATH).write_text("{broken")
+        restarts = self.restart_calls
+        with mock.patch.object(self.upd, "write_state", side_effect=OSError(28, "No space")):
+            self.assertEqual(self.install_from(), 1)
+        with self.assertRaises(self.upd.UpdateError):  # still damaged, so nothing is installed
+            self.upd.run()
+        self.assertEqual(self.restart_calls, restarts)
+        with mock.patch.object(self.upd, "install_files", side_effect=OSError(28, "No space")):
+            self.assertEqual(self.install_from(), 1)
+        self.assertEqual(Path(self.upd.REJECTED_PATH + ".damaged").read_text(), "{broken")
+        restarts = self.restart_calls
+        self.assertEqual(self.upd.run(), 1)
+        self.assertEqual(self.restart_calls, restarts)
+        self.behaviour["1.3.0"] = "ok"
+        self.assertEqual(self.install_from(), 0)
+        self.assertFalse(os.path.exists(self.upd.REJECTED_PATH))
+
+    def test_shutdown_during_the_check_does_not_reject_the_release(self):
+        for interrupted in (False, True):
+            self.setUp()
+            self.keep_updater()
+            if interrupted:  # the shutdown comes while a recovery checks the release
+                begin, self.upd.begin_verification = (
+                    self.upd.begin_verification, mock.Mock(side_effect=KeyboardInterrupt))
+                with self.assertRaises(KeyboardInterrupt):
+                    self.upd.run()
+                self.upd.begin_verification = begin
+            self.system_state = "stopping"
+            self.behaviour["1.3.0"] = self.behaviour["1.2.0"] = "dead"
+            old = self.package() if not interrupted else None
+            self.assertEqual(self.upd.run(), 2)
+            self.assertTrue(os.path.exists(self.upd.PENDING_PATH))
+            self.system_state = "starting"
+            self.behaviour["1.3.0"] = self.behaviour["1.2.0"] = "ok"
+            self.assertEqual(self.upd.run(resume_only=True), 0)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+            if old:
+                self.assertEqual(self.package(), old)
+            self.assertNotEqual(self.package(), self.new_package())
+            self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+            self.assertEqual(self.upd.run(), 0)
+            self.assertEqual(self.package(), self.new_package())
+
+    def test_broken_release_is_rejected_on_a_degraded_or_starting_node(self):
+        for state in ("degraded", "starting", "maintenance", ""):
+            self.setUp()
+            self.system_state = state
+            self.behaviour["1.3.0"] = "dead"
+            self.assertEqual(self.upd.run(), 1)
+            self.assertFalse(os.path.exists(self.upd.PENDING_PATH))
+            self.assertTrue(self.upd.is_rejected(self.upd.package_id(self.manifest)))
+
     def test_forced_retry_succeeds_if_the_rejection_cannot_be_removed(self):
         self.behaviour["1.3.0"] = "dead"
         self.assertEqual(self.upd.run(), 1)
@@ -1111,10 +1169,14 @@ class UpdaterTest(unittest.TestCase):
         self.assert_unchanged()
         self.assertFalse(self.upd.is_rejected(self.upd.package_id(self.manifest)))
 
-    def test_closed_terminal_does_not_stop_an_update(self):
-        with mock.patch("builtins.print", side_effect=OSError(5, "I/O error")):
-            self.assertEqual(self.upd.run(), 0)
-        self.assertEqual(self.package(), self.new_package())
+    def test_closed_output_does_not_change_the_exit_code(self):
+        program = ("import importlib.util as i; s = i.spec_from_file_location('u', %r); "
+                   "u = i.module_from_spec(s); s.loader.exec_module(u); u.log('x'); u.log('y')")
+        env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run(["python3", "-c", program % str(UPDATER)], env=env,
+                                    stdout=full, stderr=subprocess.PIPE, check=False)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
 
     def test_undoing_a_verified_release_does_not_reject_it(self):
         # The updater is replaced last. If that fails, the release itself was fine.
