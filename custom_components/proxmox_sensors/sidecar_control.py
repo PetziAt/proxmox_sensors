@@ -1,6 +1,7 @@
 """Pinned HTTPS client for the independent Sidecar update broker."""
 
 import json
+import re
 import ssl
 
 from aiohttp import ClientTimeout, Fingerprint
@@ -56,6 +57,11 @@ def _pinned_ca_context(ca_pem):
 
 class SidecarNodeMismatch(ValueError):
     """The enrollment string was created on another Proxmox VE node."""
+
+
+def request_number(value):
+    """Requests are numbered in the order the node runs them. 0: not a request."""
+    return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) else 0
 
 
 async def _read_json(response, limit=4096):
@@ -144,7 +150,12 @@ class SidecarControlClient:
         return await self._authenticated("GET", "/status")
 
     async def async_install(self):
-        return await self._authenticated("POST", "/update")
+        """Request an update. Returns the number of the request."""
+        result = await self._authenticated("POST", "/update")
+        number = request_number(result.get("request"))
+        if not number:
+            raise ValueError("Invalid Sidecar update request number")
+        return number
 
     async def async_monitor_version(self):
         session = async_get_clientsession(self.hass)
