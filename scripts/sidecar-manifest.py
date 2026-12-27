@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""Maintain and validate the pinned Sidecar release in sidecar-versions.json.
+"""Build and validate the signed Sidecar release manifest.
 
-  bump <commit>  Pin latest_stable, sidecar.url and sidecar.sha256 to the
-                 pve-sensors-api.py of <commit>.
-  check          Validate the manifest against the git history (used by CI).
+  build <commit>  Describe the Sidecar package of <commit> in
+                  sidecar-update-manifest.json and set latest_stable in
+                  sidecar-versions.json. The result still has to be signed.
+  check           Validate both files against each other, the signature and the
+                  git history (used by CI).
 
-The pinned commit must already be on the official main branch (--main-ref,
-default origin/main). Release flow: merge the Sidecar change first, then pin
-its main commit in a separate commit or PR:
+sidecar-update-manifest.json is what pve-sensors-update installs. It is only
+accepted with a valid Ed25519 signature (sidecar-update-manifest.json.sig) of
+the key in sidecar-update-public.pem. sidecar-versions.json stays as it is for
+released versions of the integration, which read latest_stable from it.
 
-  git fetch origin && python3 scripts/sidecar-manifest.py bump origin/main
+Release flow: merge the Sidecar change first, then describe its main commit in
+a separate commit or PR. The private key stays outside the repository:
 
-Once the manifest has a "sidecar" object, change latest_stable only through
-bump: a hand-edited latest_stable that differs from the pinned file makes every
-node download and reject the pinned file until the manifest is fixed.
+  git fetch origin && python3 scripts/sidecar-manifest.py build origin/main
+  node scripts/sign-sidecar-release.mjs /secure/release-key.pem \\
+      scripts/sidecar-update-manifest.json scripts/sidecar-update-manifest.json.sig
+  python3 scripts/sidecar-manifest.py check
 
-Works offline on the local git history; run from a full clone.
+Commit all three files together. Works offline on the local git history; run
+from a full clone.
 
 "origin/main" is whatever the clone calls origin: in a fork it is the fork's
 main. The authoritative check is the CI run on the upstream repository
@@ -25,25 +31,37 @@ main. The authoritative check is the CI run on the upstream repository
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-REPO_URL_PREFIX = "https://raw.githubusercontent.com/Javisen/proxmox_sensors/"
-SIDECAR_REPO_PATH = "scripts/pve-sensors-api.py"
-SIDECAR_URL_RE = re.compile(
-    re.escape(REPO_URL_PREFIX) + r"(?P<commit>[0-9a-f]{40})/" + re.escape(SIDECAR_REPO_PATH)
-)
+SCRIPTS = "scripts"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
-SHA256_RE = re.compile(r"[0-9a-f]{64}")
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST_PATH = ROOT / "scripts" / "sidecar-versions.json"
+UPDATER_PATH = Path(__file__).resolve().parent / "pve-sensors-update.py"
+VERSIONS_NAME = "sidecar-versions.json"
+MANIFEST_NAME = "sidecar-update-manifest.json"
+SIGNATURE_NAME = MANIFEST_NAME + ".sig"
+PUBLIC_KEY_NAME = "sidecar-update-public.pem"
+
+
+def load_updater():
+    """The checks here are the ones a node applies, so use the node's code."""
+    spec = importlib.util.spec_from_file_location("pve_sensors_update", UPDATER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class ManifestError(Exception):
     pass
+
+
+def scripts_path(name):
+    return ROOT / SCRIPTS / name
 
 
 def git(*args):
@@ -55,31 +73,6 @@ def git(*args):
             f"git {' '.join(args)} failed: {result.stderr.decode(errors='replace').strip()}"
         )
     return result.stdout
-
-
-def module_constant(source, name):
-    """Value of a top-level NAME = <constant> or NAME: T = <constant>, else None."""
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
-            return value.value if isinstance(value, ast.Constant) else None
-    return None
-
-
-def sidecar_version(source):
-    value = module_constant(source, "SIDECAR_VERSION")
-    if isinstance(value, str) and VERSION_RE.fullmatch(value):
-        return value
-    raise ManifestError(f"SIDECAR_VERSION missing or not x.y.z: {value!r}")
-
-
-def loopback_health_path(source):
-    return module_constant(source, "LOOPBACK_HEALTH_PATH")
 
 
 def require_on_main(commit, main_ref):
@@ -97,94 +90,132 @@ def require_on_main(commit, main_ref):
         )
 
 
-def check_updatable(source, label):
-    # pve-sensors-update verifies the restarted service through this loopback
-    # request. A Sidecar without it answers 403, so every update would roll back.
-    if loopback_health_path(source) != "/health?compat=1":
-        raise ManifestError(
-            f"{label} has no loopback /health?compat=1 access; "
-            "auto-updates to it would always roll back"
-        )
+def package_at(commit, updater):
+    """{name: content} of every package file in scripts/ of COMMIT."""
+    listing = git("ls-tree", "--name-only", f"{commit}:{SCRIPTS}").decode().splitlines()
+    names = sorted(name for name in listing if updater.PACKAGE_NAME_RE.fullmatch(name))
+    return {name: git("show", f"{commit}:{SCRIPTS}/{name}") for name in names}
 
 
-def sidecar_at(commit):
-    return git("show", f"{commit}:{SIDECAR_REPO_PATH}")
+def check_package(package, updater, label):
+    """Apply the checks a node applies before installing. Returns the version."""
+    missing = [name for name in updater.REQUIRED_FILES if name not in package]
+    if missing:
+        raise ManifestError(f"{label} lacks {', '.join(missing)}")
+    for name, data in package.items():
+        if name.endswith(".py"):
+            try:
+                ast.parse(data.decode("utf-8"))
+            except (SyntaxError, ValueError) as err:
+                raise ManifestError(f"{name} of {label} is not valid Python: {err}") from err
+    version, has_loopback = updater.inspect_source(package[updater.API_FILE].decode("utf-8"))
+    if version is None:
+        raise ManifestError(f"{label} has no SIDECAR_VERSION")
+    # A Sidecar without it answers 403, so every update to it would roll back.
+    if not has_loopback:
+        raise ManifestError(f"{label} has no loopback {updater.LOOPBACK_HEALTH_PATH} access")
+    return version
 
 
-def load_manifest():
+def load_versions():
+    path = scripts_path(VERSIONS_NAME)
     try:
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        versions = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as err:
-        raise ManifestError(f"Cannot read {MANIFEST_PATH}: {err}") from err
-    if not isinstance(manifest, dict):
-        raise ManifestError(f"{MANIFEST_PATH} must contain a JSON object")
-    version = manifest.get("schema_version")
+        raise ManifestError(f"Cannot read {path}: {err}") from err
+    if not isinstance(versions, dict):
+        raise ManifestError(f"{path} must contain a JSON object")
+    version = versions.get("schema_version")
     # bool is a subclass of int: reject `true` explicitly
     if type(version) is not int or version != 1:
-        raise ManifestError("schema_version must be the integer 1")
-    return manifest
+        raise ManifestError(f"{VERSIONS_NAME}: schema_version must be the integer 1")
+    return versions
 
 
-def bump(commit, main_ref):
+def build(commit, main_ref, updater):
     full = git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
     require_on_main(full, main_ref)
-    data = sidecar_at(full)
-    source = data.decode("utf-8")
-    version = sidecar_version(source)
-    check_updatable(source, f"Sidecar at {full}")
-    manifest = load_manifest()
-    manifest["latest_stable"] = version
-    manifest["sidecar"] = {
-        "url": f"{REPO_URL_PREFIX}{full}/{SIDECAR_REPO_PATH}",
-        "sha256": hashlib.sha256(data).hexdigest(),
+    package = package_at(full, updater)
+    version = check_package(package, updater, f"the Sidecar package at {full}")
+    versions = load_versions()
+    manifest = {
+        "schema_version": updater.MANIFEST_SCHEMA,
+        "version": version,
+        "revision": full,
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in package.items()},
     }
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Pinned Sidecar {version} to {full}")
+    raw = (json.dumps(manifest, indent=2) + "\n").encode()
+    updater.parse_manifest(raw)
+    if len(raw) > updater.MANIFEST_MAX_BYTES:
+        raise ManifestError(f"{MANIFEST_NAME} would exceed {updater.MANIFEST_MAX_BYTES} bytes")
+    versions["latest_stable"] = version
+    scripts_path(MANIFEST_NAME).write_bytes(raw)
+    # The old signature can never match the new manifest.
+    scripts_path(SIGNATURE_NAME).unlink(missing_ok=True)
+    scripts_path(VERSIONS_NAME).write_text(json.dumps(versions, indent=2) + "\n", encoding="utf-8")
+    print(f"Described Sidecar {version} at {full} ({len(package)} files). Sign it with:\n"
+          f"  node scripts/sign-sidecar-release.mjs PRIVATE_KEY "
+          f"{SCRIPTS}/{MANIFEST_NAME} {SCRIPTS}/{SIGNATURE_NAME}")
 
 
-def check(main_ref):
-    manifest = load_manifest()
-    latest = manifest.get("latest_stable")
+def check_no_private_key():
+    for path in sorted((ROOT / SCRIPTS).glob("**/*")):
+        if path.suffix in (".pem", ".key") and b"PRIVATE KEY" in path.read_bytes():
+            raise ManifestError(f"{path} is a private key and must never be committed")
+
+
+def check_signed_release(latest, main_ref, updater):
+    raw = scripts_path(MANIFEST_NAME).read_bytes()
+    if len(raw) > updater.MANIFEST_MAX_BYTES:
+        raise ManifestError(f"{MANIFEST_NAME} exceeds {updater.MANIFEST_MAX_BYTES} bytes")
+    key = scripts_path(PUBLIC_KEY_NAME)
+    signature = scripts_path(SIGNATURE_NAME)
+    for path in (key, signature):
+        if not path.is_file():
+            raise ManifestError(f"{MANIFEST_NAME} needs {path.name}")
+    updater.verify_signature(raw, signature.read_bytes(), str(key))
+    release = updater.parse_manifest(raw)
+    if release["version"] != latest:
+        raise ManifestError(
+            f"{MANIFEST_NAME} describes {release['version']}, latest_stable is {latest}")
+    require_on_main(release["revision"], main_ref)
+    package = package_at(release["revision"], updater)
+    if set(package) != set(release["files"]):
+        difference = sorted(set(package) ^ set(release["files"]))
+        raise ManifestError(f"{MANIFEST_NAME} and its revision differ in {', '.join(difference)}")
+    for name, data in package.items():
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != release["files"][name]:
+            raise ManifestError(f"{name}: manifest says {release['files'][name]}, file is {digest}")
+    version = check_package(package, updater, "the released Sidecar package")
+    if version != latest:
+        raise ManifestError(f"the released Sidecar reports {version}, latest_stable is {latest}")
+    print(f"Signed Sidecar release {latest} at {release['revision']} OK")
+
+
+def check(main_ref, updater):
+    check_no_private_key()
+    latest = load_versions().get("latest_stable")
     if not isinstance(latest, str) or not VERSION_RE.fullmatch(latest):
         raise ManifestError("latest_stable must be a x.y.z version")
 
+    head = scripts_path(updater.API_FILE).read_text(encoding="utf-8")
     try:
-        head_version = sidecar_version((ROOT / SIDECAR_REPO_PATH).read_text(encoding="utf-8"))
-    except ManifestError as err:
-        # A development version on main is fine; it is just never pinned.
-        print(f"Warning: {SIDECAR_REPO_PATH}: {err}, skipping comparison with latest_stable")
+        head_version, _ = updater.inspect_source(head)
+    except updater.UnknownVersion as err:
+        # A development version on main is fine; it is just never released.
+        print(f"Warning: {updater.API_FILE}: {err}, skipping comparison with latest_stable")
         head_version = None
-    if head_version and tuple(map(int, head_version.split("."))) < tuple(map(int, latest.split("."))):
+    if head_version and updater.parse_version(head_version) < updater.parse_version(latest):
         raise ManifestError(
-            f"{SIDECAR_REPO_PATH} is {head_version}, older than latest_stable {latest}"
-        )
+            f"{updater.API_FILE} is {head_version}, older than latest_stable {latest}")
 
-    sidecar = manifest.get("sidecar")
-    if sidecar is None:
-        print(f"latest_stable {latest} OK, no pinned Sidecar release (auto-update inactive)")
-        return
-    if not isinstance(sidecar, dict):
-        raise ManifestError("sidecar must be an object")
-    match = SIDECAR_URL_RE.fullmatch(str(sidecar.get("url")))
-    if not match:
-        raise ManifestError(f"sidecar.url not allowed: {sidecar.get('url')!r}")
-    sha256 = sidecar.get("sha256")
-    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
-        raise ManifestError("sidecar.sha256 must be 64 lowercase hex characters")
-
-    require_on_main(match.group("commit"), main_ref)
-    data = sidecar_at(match.group("commit"))
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != sha256:
-        raise ManifestError(f"sidecar.sha256 mismatch: manifest {sha256}, file {digest}")
-    pinned_source = data.decode("utf-8")
-    check_updatable(pinned_source, "pinned Sidecar")
-    pinned_version = sidecar_version(pinned_source)
-    if pinned_version != latest:
-        raise ManifestError(
-            f"pinned Sidecar is {pinned_version}, latest_stable is {latest}"
-        )
-    print(f"Pinned Sidecar {latest} at {match.group('commit')} OK")
+    if scripts_path(MANIFEST_NAME).exists():
+        check_signed_release(latest, main_ref, updater)
+    elif scripts_path(SIGNATURE_NAME).exists():
+        raise ManifestError(f"{SIGNATURE_NAME} without {MANIFEST_NAME}")
+    else:
+        print(f"latest_stable {latest} OK, no signed release published (updater inactive)")
 
 
 def main(argv=None):
@@ -194,16 +225,17 @@ def main(argv=None):
         help="ref of the official main branch (default: origin/main)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    bump_parser = sub.add_parser("bump", help="pin the Sidecar of a commit")
-    bump_parser.add_argument("commit")
-    sub.add_parser("check", help="validate the manifest")
+    build_parser = sub.add_parser("build", help="describe the Sidecar package of a commit")
+    build_parser.add_argument("commit")
+    sub.add_parser("check", help="validate manifest, signature and versions")
     args = parser.parse_args(argv)
+    updater = load_updater()
     try:
-        if args.command == "bump":
-            bump(args.commit, args.main_ref)
+        if args.command == "build":
+            build(args.commit, args.main_ref, updater)
         else:
-            check(args.main_ref)
-    except (ManifestError, SyntaxError, UnicodeError) as err:
+            check(args.main_ref, updater)
+    except (ManifestError, updater.UpdateError, OSError, ValueError) as err:
         print(f"Error: {err}", file=sys.stderr)
         return 1
     return 0
