@@ -833,11 +833,13 @@ class UpdaterTest(unittest.TestCase):
         original = self.fake_systemctl
 
         def no_reload(*args, timeout=None):
-            if args == ("daemon-reload",):
+            # The first one belongs to the update, the second one to the rollback.
+            if args == ("daemon-reload",) and args in self.systemctl_calls:
                 return subprocess.CompletedProcess(args, 1, "", "failed")
             return original(*args, timeout=timeout)
 
         self.upd.systemctl = no_reload
+        self.behaviour["1.3.0"] = "wrong_version"
         self.assertEqual(self.upd.run(), 1)
         self.assert_unchanged()
         self.assertEqual(self.reported, "1.2.0")
