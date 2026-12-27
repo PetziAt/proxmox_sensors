@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 import logging
+from aiohttp import ClientError
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import entity_registry as er
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers import selector
 from homeassistant.helpers.translation import async_get_translations
@@ -30,6 +32,12 @@ from .logic.cluster_scope import (
     cluster_scope_status, entry_cluster_scope_id, new_cluster_scope_id,
 )
 from .logic.cluster_scope import associated_cluster_for_pve
+from .logic.sidecar_control import parse_enrollment
+from .sidecar_control import SidecarControlClient, sidecar_node_device
+from .sidecar_owner import (
+    CONTROL_KEY, async_migrate_legacy_owner, control_from_enrollment,
+    control_identity_owner, plan_legacy_owner_migration,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +67,37 @@ async def _apply_pve_option_updates(hass, entry, entries, plans, new_data,
         reload_entries.append(entry.entry_id)
     for entry_id in reload_entries:
         await hass.config_entries.async_reload(entry_id)
+
+
+def _parse_enrollment(user_input, errors):
+    try:
+        return parse_enrollment(user_input["enrollment"])
+    except (KeyError, ValueError):
+        errors["enrollment"] = "invalid_enrollment"
+        return None
+
+
+def _sidecar_is_paired(hass, target, enrollment):
+    try:
+        return bool(target.data.get(CONTROL_KEY)
+                    or control_identity_owner(hass, enrollment["id"]))
+    except ValueError:
+        return True
+
+
+async def _async_pair_sidecar(hass, enrollment, errors):
+    """Use the one-time code; return the control record to store, or None."""
+    client = SidecarControlClient(
+        hass, enrollment["host"], enrollment["fingerprint"], port=enrollment["port"],
+    )
+    try:
+        ca_pem = await client.async_trust()
+        secret = await client.async_pair(enrollment["code"], enrollment["id"])
+        return control_from_enrollment(enrollment, secret, ca_pem)
+    except (ClientError, TimeoutError, ValueError) as err:
+        _LOGGER.warning("Sidecar pairing failed: %s", err)
+        errors["base"] = "sidecar_pair_failed"
+        return None
 
 
 class ProxmoxOptionsFlow(config_entries.OptionsFlow):
@@ -201,16 +240,175 @@ class ProxmoxOptionsFlow(config_entries.OptionsFlow):
         )
 
     async def async_step_init(self, user_input=None) -> FlowResult:
+        data = self.config_entry.data
+        server_type = data.get(CONF_PLATFORM_TYPE, "PVE")
+        if server_type == "SIDECAR":
+            return await self.async_step_sidecar_control_options(user_input)
+        # The settings forms submit to this step too, so only its first call is
+        # the menu.
+        if user_input is not None or server_type not in ("PVE", "CLUSTER"):
+            return await self.async_step_settings(user_input)
+        menu = ["settings"]
+        if server_type == "PVE" and data.get(CONTROL_KEY):
+            menu += ["renew_sidecar", "remove_sidecar"]
+        else:
+            menu.append("pair_sidecar")
+            if server_type == "PVE" and self._paired_sidecars_for_node():
+                menu.append("manage_sidecar")
+        return self.async_show_menu(step_id="init", menu_options=menu)
 
-        conf = self.config_entry.data
-        server_type = conf.get(CONF_PLATFORM_TYPE, "PVE")
-
+    async def async_step_settings(self, user_input=None) -> FlowResult:
+        server_type = self.config_entry.data.get(CONF_PLATFORM_TYPE, "PVE")
         if server_type in ("CLUSTER", "PDM"):
             return await self.async_step_cluster(user_input)
         elif server_type == "PBS":
             return await self.async_step_pbs(user_input)
         else:
             return await self.async_step_pve(user_input)
+
+    async def async_step_pair_sidecar(self, user_input=None) -> FlowResult:
+        errors = {}
+        is_cluster = self.config_entry.data.get(CONF_PLATFORM_TYPE) == "CLUSTER"
+        schema = {vol.Required("enrollment"): str}
+        if is_cluster:
+            schema[vol.Required("sidecar_node_entry_id")] = vol.In(self._sidecar_node_choices())
+        if user_input is not None:
+            node_entry_id = (
+                user_input.get("sidecar_node_entry_id") if is_cluster
+                else self.config_entry.entry_id
+            )
+            target = self.hass.config_entries.async_get_entry(node_entry_id)
+            enrollment = _parse_enrollment(user_input, errors)
+            if enrollment is None:
+                pass
+            elif sidecar_node_device(self.hass, node_entry_id) is None:
+                errors["base"] = "sidecar_node_unavailable"
+            elif _sidecar_is_paired(self.hass, target, enrollment):
+                errors["base"] = "sidecar_already_paired"
+            else:
+                control = await _async_pair_sidecar(self.hass, enrollment, errors)
+                if control and _sidecar_is_paired(self.hass, target, enrollment):
+                    errors["base"] = "sidecar_already_paired"
+                elif control:
+                    self.hass.config_entries.async_update_entry(
+                        target, data={**target.data, CONTROL_KEY: control},
+                    )
+                    await self.hass.config_entries.async_reload(target.entry_id)
+                    return self._finish_without_changes()
+        return self.async_show_form(
+            step_id="pair_sidecar", data_schema=vol.Schema(schema), errors=errors,
+        )
+
+    def _finish_without_changes(self):
+        # The data of an options flow replaces all options of the entry.
+        return self.async_create_entry(title="", data=dict(self.config_entry.options))
+
+    def _sidecar_node_choices(self):
+        return {
+            entry.entry_id: f"{entry.data.get(CONF_NODE, entry.title)} ({entry.title})"
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            if entry.data.get(CONF_PLATFORM_TYPE) == "PVE"
+            and sidecar_node_device(self.hass, entry.entry_id) is not None
+        }
+
+    def _paired_sidecars_for_node(self):
+        node_entry_id = self.config_entry.entry_id
+        return {
+            entry.entry_id: entry.title
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            if entry.data.get(CONF_PLATFORM_TYPE) == "SIDECAR"
+            and entry.data.get("sidecar_node_entry_id") in (None, node_entry_id)
+        }
+
+    async def async_step_manage_sidecar(self, user_input=None) -> FlowResult:
+        choices = self._paired_sidecars_for_node()
+        errors = {}
+        if user_input is not None:
+            entry_id = user_input.get("sidecar_entry_id")
+            sidecar_entry = self.hass.config_entries.async_get_entry(entry_id)
+            if entry_id not in choices or sidecar_entry is None:
+                errors["base"] = "sidecar_node_unavailable"
+            else:
+                try:
+                    plan = plan_legacy_owner_migration(self.hass, self.config_entry, sidecar_entry)
+                    await async_migrate_legacy_owner(self.hass, plan)
+                except ValueError:
+                    errors["base"] = "sidecar_registry_conflict"
+                else:
+                    return self._finish_without_changes()
+        return self.async_show_form(
+            step_id="manage_sidecar",
+            data_schema=vol.Schema({vol.Required("sidecar_entry_id"): vol.In(choices)}),
+            errors=errors,
+        )
+
+    async def async_step_renew_sidecar(self, user_input=None) -> FlowResult:
+        errors = {}
+        if user_input is not None:
+            enrollment = _parse_enrollment(user_input, errors)
+            if enrollment is None:
+                pass
+            elif enrollment["id"] != self.config_entry.data.get(CONTROL_KEY, {}).get("id"):
+                errors["base"] = "sidecar_identity_changed"
+            else:
+                control = await _async_pair_sidecar(self.hass, enrollment, errors)
+                if control:
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry, data={**self.config_entry.data, CONTROL_KEY: control},
+                    )
+                    await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+                    return self._finish_without_changes()
+        return self.async_show_form(
+            step_id="renew_sidecar",
+            data_schema=vol.Schema({vol.Required("enrollment"): str}),
+            errors=errors,
+        )
+
+    async def async_step_remove_sidecar(self, user_input=None) -> FlowResult:
+        if user_input is None:
+            return self.async_show_form(
+                step_id="remove_sidecar",
+                data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            )
+        if user_input.get("confirm"):
+            data = dict(self.config_entry.data)
+            control = data.pop(CONTROL_KEY, {})
+            self.hass.config_entries.async_update_entry(self.config_entry, data=data)
+            await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+            registry = er.async_get(self.hass)
+            entity_id = registry.async_get_entity_id(
+                "update", DOMAIN, f"sidecar_control_{control.get('id')}_update",
+            )
+            if entity_id:
+                registry.async_remove(entity_id)
+        return self._finish_without_changes()
+
+    async def async_step_sidecar_control_options(self, user_input=None) -> FlowResult:
+        errors = {}
+        if user_input is not None:
+            enrollment = _parse_enrollment(user_input, errors)
+            if enrollment is None:
+                pass
+            elif enrollment["id"] != self.config_entry.data.get("sidecar_control_id"):
+                errors["base"] = "sidecar_identity_changed"
+            else:
+                control = await _async_pair_sidecar(self.hass, enrollment, errors)
+                if control:
+                    self.hass.config_entries.async_update_entry(self.config_entry, data={
+                        **self.config_entry.data,
+                        CONF_HOST: control["host"],
+                        "sidecar_control_port": control["port"],
+                        "sidecar_control_fingerprint": control["fingerprint"],
+                        "sidecar_control_secret": control["secret"],
+                        "sidecar_control_ca_pem": control["ca_pem"],
+                    })
+                    await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+                    return self._finish_without_changes()
+        return self.async_show_form(
+            step_id="sidecar_control_options",
+            data_schema=vol.Schema({vol.Required("enrollment"): str}),
+            errors=errors,
+        )
 
     # ===== CLUSTER OPTIONS ===================================
 

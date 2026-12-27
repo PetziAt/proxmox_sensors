@@ -134,6 +134,12 @@
   },
   "options": {
     "error": {
+      "invalid_enrollment": "Enter the complete Sidecar enrollment string.",
+      "sidecar_already_paired": "This Sidecar or this PVE node is already paired.",
+      "sidecar_identity_changed": "The enrollment string belongs to a different Sidecar. If the node was reinstalled, remove the pairing first and pair it again.",
+      "sidecar_pair_failed": "Could not verify or pair the Sidecar control service. Check that Home Assistant can reach it and that its address is in ALLOWED_IPS, then create a new enrollment string on the node.",
+      "sidecar_node_unavailable": "The PVE node device is unavailable or ambiguous. Load that node first and try again.",
+      "sidecar_registry_conflict": "The existing Sidecar update device has Registry data that cannot be moved safely. Nothing was changed.",
       "guest_discovery_unavailable": "Guest discovery is unavailable. Guest selections will be preserved.",
       "guest_selection_changed": "Guest selections changed in another Options flow. Reopen Options and try again.",
       "guest_inventory_changed": "The guest inventory changed. Reopen Options and try again.",
@@ -153,7 +159,39 @@
       "entry_not_loaded": "Integration not loaded yet, please try again."
     },
     "step": {
+      "pair_sidecar": {
+        "title": "Pair Sidecar updater",
+        "description": "Paste the one-time enrollment string shown by the Sidecar installer on the Proxmox node. Home Assistant can then start Sidecar updates on that node.",
+        "data": {"enrollment": "One-time enrollment string", "sidecar_node_entry_id": "PVE node"}
+      },
+      "renew_sidecar": {
+        "title": "Renew Sidecar pairing",
+        "description": "Paste a new one-time enrollment string from the same Sidecar. The update entity is kept.",
+        "data": {"enrollment": "New one-time enrollment string"}
+      },
+      "remove_sidecar": {
+        "title": "Remove Sidecar pairing",
+        "description": "Home Assistant forgets the pairing and removes the Sidecar update entity. The service on the Proxmox node is not changed.",
+        "data": {"confirm": "Remove the pairing"}
+      },
+      "manage_sidecar": {
+        "title": "Move Sidecar pairing",
+        "description": "Move the existing pairing into this PVE node. The update entity is kept; the separate Sidecar Update entry is removed.",
+        "data": {"sidecar_entry_id": "Paired Sidecar"}
+      },
+      "sidecar_control_options": {
+        "title": "Sidecar update control",
+        "description": "To renew the pairing, create a new enrollment string on this same Sidecar and paste it here.",
+        "data": {"enrollment": "New one-time enrollment string"}
+      },
       "init": {
+        "menu_options": {
+          "settings": "Monitoring options",
+          "pair_sidecar": "Pair Sidecar updater",
+          "renew_sidecar": "Renew Sidecar pairing",
+          "remove_sidecar": "Remove Sidecar pairing",
+          "manage_sidecar": "Move existing Sidecar pairing to this node"
+        },
         "title": "Proxmox Extended Sensors — Options",
         "description": "Configure monitoring and management options for this integration.",
         "data": {
@@ -767,7 +805,15 @@
     "switch": {
       "smart_disk_monitoring": {"name": "SMART monitoring"},
       "smart_disk_standby": {"name": "Protect HDD standby"}
-    }
+    },
+    "update": {"sidecar_control": {"name": "Sidecar update", "state_attributes": {"update_status": {"name": "Update status"}, "update_reason": {"name": "Reason"}}}}
+  },
+  "exceptions": {
+    "sidecar_unreachable": {"message": "The update was not started, the Sidecar update control did not answer: {reason}"},
+    "sidecar_update_failed": {"message": "The Sidecar was not updated: {reason}"},
+    "sidecar_update_rolled_back": {"message": "The new Sidecar release failed its check and the previous one was restored. Details: journalctl -u pve-sensors-update on the node"},
+    "sidecar_update_rollback_failed": {"message": "The Sidecar update failed and could not be undone. Repair the node with the Sidecar installer: {reason}"},
+    "sidecar_update_timeout": {"message": "The node reported no result within {minutes} minutes. Check journalctl -u pve-sensors-update on the node"}
   },
   "selector": {
     "platform_type": {
