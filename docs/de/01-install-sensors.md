@@ -39,33 +39,40 @@ Nur die angegebenen IP-Adressen dürfen auf den Hardware-Sidecar zugreifen.
 
 > **Hinweis:** Wenn der Sidecar bereits installiert ist, führe denselben Befehl erneut aus, um die bestehende Installation zu aktualisieren und die autorisierten Home-Assistant-IP-Adressen zu konfigurieren.
 
-### Optionale automatische Updates
+### Optionale Updates
 
-Der Installer fragt, ob automatische Updates aktiviert werden sollen. Sie sind **standardmäßig deaktiviert**. Beim erneuten Ausführen des Installers ist deine letzte Antwort voreingestellt.
+Der Installer stellt zwei Fragen. Beide Optionen sind **standardmäßig deaktiviert**, ein erneuter Lauf schlägt deine bisherigen Antworten vor:
 
-Wenn aktiviert, startet `pve-sensors-update.timer` einmal täglich zu einer zufälligen Uhrzeit `/usr/local/sbin/pve-sensors-update`. Der Updater:
+- **Automatische Updates**: Der Node sucht einmal täglich zu einer zufälligen Zeit nach einem neuen Release.
+- **Updates aus Home Assistant**: Das Gerät des Nodes bekommt in Home Assistant eine Sidecar-Update-Entität mit Installieren-Knopf, siehe [unten](#updates-aus-home-assistant).
 
-- installiert nur die stabile Version aus dem [offiziellen Release-Manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-versions.json) und macht nie ein Downgrade. Einen Sidecar mit unbekannter Version (z. B. einen Entwicklungs-Build) lässt er unverändert;
-- lädt nur über HTTPS aus dem offiziellen Repository, fest auf einen Commit gepinnt, und prüft vor der Installation SHA-256-Prüfsumme und Version der Datei;
-- lässt `sidecar.conf` und die Sicherheitseinstellungen des Dienstes unverändert;
-- startet den Sidecar neu und prüft, dass er die neue Version meldet und 15 Sekunden ohne Neustart läuft. Ist das nicht der Fall, stellt er automatisch die vorherige Version aus `/var/lib/pve-sensors-update/pve-sensors-api.py.bak` wieder her;
-- schließt ein unterbrochenes Update (z. B. durch einen Neustart) beim nächsten Lauf ab oder rollt es zurück;
-- installiert ein Release, das auf diesem Node schon einmal fehlgeschlagen ist, nie wieder (über die Prüfsumme gemerkt, auch nach späteren erfolgreichen Updates). Jeder tägliche Lauf endet dann mit `1`, bis das Manifest eine andere Datei pinnt, damit das Problem sichtbar bleibt. `--force` versucht es trotzdem erneut.
+Voraussetzung ist Proxmox VE 8 oder PBS 3 oder neuer (OpenSSL 3). Beide Optionen erscheinen, sobald das Projekt sein erstes signiertes Release veröffentlicht hat. Bis dahin richtet der Installer nur die Überwachung ein.
 
-Der API-Dienst aktualisiert sich nie selbst. Das Update läuft im separaten `pve-sensors-update.service`. Um nach einem Update die laufende Version zu prüfen, fragt der Updater `GET /health?compat=1` lokal auf dem Node ab. Das ist die einzige Anfrage, die der Sidecar von einer Loopback-Adresse (`127.0.0.0/8`) annimmt, ohne dass sie in `ALLOWED_IPS` steht. Sie liefert nur Version und Capabilities und liest weder Sensoren noch Festplatten.
+Beide nutzen denselben Updater, `/usr/local/sbin/pve-sensors-update`. Er:
+
+- installiert nur das Release aus dem [offiziellen Release-Manifest](https://github.com/Javisen/proxmox_sensors/blob/main/scripts/sidecar-update-manifest.json), das eine gültige Signatur des Release-Schlüssels haben muss, und macht nie ein Downgrade. Ein Sidecar mit unbekannter Version (z. B. ein Entwicklungs-Build) bleibt unangetastet;
+- prüft die SHA-256 jeder Datei, bevor er etwas ändert;
+- aktualisiert das ganze Paket zusammen: Monitoring-API, den Updater selbst, den optionalen HTTPS-Dienst und deren systemd-Units. Fehlende oder veränderte Dateien werden repariert;
+- lässt `sidecar.conf` und `pve-sensors.service` unverändert;
+- startet den Sidecar neu und prüft, ob er die neue Version meldet und 15 Sekunden ohne Neustart läuft. Falls nicht, werden alle Dateien aus `/var/lib/pve-sensors-update/backup/` wiederhergestellt;
+- schließt ein unterbrochenes Update (z. B. durch einen Reboot) beim nächsten Boot oder Lauf ab oder macht es rückgängig;
+- installiert ein Release, das auf diesem Node fehlgeschlagen ist, nicht erneut. Jeder tägliche Lauf endet dann mit `1`, bis ein anderes Release erscheint, damit das Problem sichtbar bleibt. `--force` und der Knopf in Home Assistant versuchen es trotzdem.
+
+Die Monitoring-API aktualisiert sich nie selbst. Das Update läuft im separaten `pve-sensors-update.service`, der nach `/usr/local/bin`, `/usr/local/sbin` und `/etc/systemd/system` schreiben darf. Um nach einem Update die laufende Version zu prüfen, fragt der Updater `GET /health?compat=1` vom Node selbst ab. Das ist die einzige Anfrage, die der Sidecar von einer Loopback-Adresse (`127.0.0.0/8`) ohne Eintrag in `ALLOWED_IPS` annimmt. Sie liefert nur Version und Fähigkeiten und liest weder Sensoren noch Datenträger.
 
 Nützliche Befehle:
 
 ```bash
 pve-sensors-update --check   # zeigt den Zustand, ändert nichts (Exit 0 auch bei verfügbarem oder unterbrochenem Update)
 pve-sensors-update --force   # jetzt aktualisieren, auch wenn deaktiviert; versucht auch ein zuvor fehlgeschlagenes Release erneut
+pve-sensors-update --resume  # nur ein unterbrochenes Update abschließen oder rückgängig machen
 journalctl -u pve-sensors-update.service   # Update-Protokoll
 systemctl list-timers pve-sensors-update.timer   # nächster geplanter Lauf
 ```
 
-Exit-Codes: `0` aktuell, aktualisiert oder ein Nicht-Release-Build unverändert gelassen; `1` Update abgebrochen (z. B. falsche Prüfsumme, gepinnte Datei nicht mehr verfügbar) oder zurückgerollt; `2` Rollback fehlgeschlagen (`pve-sensors.service` manuell prüfen); `3` vorübergehendes Problem, etwa eine nicht erreichbare Release-Quelle oder ein laufender Installer (wird beim nächsten Lauf erneut versucht und nicht als Fehler gewertet). Bleibt die Release-Quelle 7 Läufe in Folge unerreichbar, endet der Lauf mit `1`, damit das Problem in `systemctl --failed` sichtbar wird. `--check` prüft nur: Exit `0` heißt, die Prüfung hat funktioniert, nicht, dass der Sidecar aktuell ist. Das steht in der Ausgabe.
+Exit-Codes: `0` aktuell, aktualisiert oder ein Nicht-Release-Build unverändert gelassen; `1` Update abgebrochen (z. B. ungültige Signatur, falsche Prüfsumme) oder zurückgerollt; `2` Rollback fehlgeschlagen (Node mit dem Installer reparieren); `3` vorübergehendes Problem, etwa eine nicht erreichbare Release-Quelle oder ein laufender Installer (wird beim nächsten Lauf erneut versucht und nicht als Fehler gewertet). Bleibt die Release-Quelle 7 Läufe in Folge unerreichbar, endet der Lauf mit `1`, damit das Problem in `systemctl --failed` sichtbar wird. `--check` prüft nur: Exit `0` heißt, die Prüfung hat funktioniert, nicht, dass der Sidecar aktuell ist. Das steht in der Ausgabe.
 
-Seinen Zustand (Sicherung, abgelehnte Releases, ein unterbrochenes Update) hält der Updater in `/var/lib/pve-sensors-update/`, nur für root lesbar. Ein erneuter Installer-Lauf prüft den laufenden Sidecar und löscht danach ein vermerktes unterbrochenes Update.
+Seinen Zustand (Sicherung, abgelehnte Releases, ein unterbrochenes Update) hält der Updater in `/var/lib/pve-sensors-update/`, nur für root lesbar. Der Installer ersetzt jede installierte Version, auch einen Entwicklungs-Build, eine neuere Version oder ein zuvor fehlgeschlagenes Release, und räumt ein unterbrochenes Update auf.
 
 **Proxy:** systemd-Dienste lesen keine Proxy-Einstellungen aus apt oder `/etc/environment`. Erreicht der Node das Internet nur über einen Proxy, trage ihn für den Update-Dienst ein:
 
@@ -75,9 +82,38 @@ systemctl edit pve-sensors-update.service
 # Environment=https_proxy=http://proxy.example:3128
 ```
 
-Um automatische Updates später ein- oder auszuschalten, führe den Installer erneut aus. Der Updater selbst wird nur über den Installer aktualisiert.
+Um eine Option später ein- oder auszuschalten, führe den Installer erneut aus.
 
-**Vertrauensmodell:** Gepinnte URL und SHA-256 stammen aus demselben Manifest im offiziellen `main`-Branch. Sie schützen vor manipulierten Downloads und davor, etwas anderes als das veröffentlichte Release zu installieren, aber nicht vor einem kompromittierten Repository. Wenn du künftigen Releases nicht automatisch vertrauen möchtest, lass automatische Updates deaktiviert.
+**Vertrauensmodell:** Releases sind mit einem privaten Schlüssel signiert, der nicht im Repository liegt. Der Installer speichert den passenden öffentlichen Schlüssel beim ersten Lauf als `/etc/proxmox-sensors/update-public.pem`. Danach akzeptiert der Node nur noch Releases mit diesem Schlüssel, selbst wenn das Repository kompromittiert wäre. Wer den Installer startet, vertraut dabei immer dem Repository, wie bei jedem Script von dort. Kündigt das Projekt einen neuen Schlüssel an, lösche diese Datei und führe den Installer erneut aus. Wenn du künftigen Releases nicht automatisch vertrauen möchtest, lass automatische Updates deaktiviert.
+
+### Updates aus Home Assistant
+
+Mit dieser Option startet der Installer einen zweiten Dienst, `pve-sensors-control.service`, auf Port 9443 (frei wählbar). Er ist von der Überwachung auf Port 9000 getrennt:
+
+- nur HTTPS, mit einem Zertifikat, das auf dem Node erzeugt und automatisch erneuert wird;
+- antwortet nur den Adressen in `ALLOWED_IPS`, mindestens eine davon muss IPv4 sein. Der Dienst selbst lauscht nur auf IPv4;
+- läuft ohne Root-Rechte und kann ein Update nur anfordern. Was installiert wird, entscheidet allein der Updater;
+- jede Anfrage ist mit einem Geheimnis authentifiziert, das beim Koppeln einmalig ausgetauscht wird.
+
+**Home Assistant koppeln:**
+
+1. Der Installer zeigt einen Einmal-Code an, der mit `pes-sidecar://` beginnt. Er gilt 10 Minuten.
+2. Öffne in Home Assistant **Einstellungen → Geräte & Dienste → Proxmox Extended Sensors**, dort die Optionen des PVE-Eintrags dieses Nodes und wähle **Sidecar-Updater koppeln**. In den Optionen eines CLUSTER-Eintrags wählst du zusätzlich den Node aus. Achte darauf, dass es der Node ist, von dem der Code stammt.
+3. Füge den Code ein.
+
+Das Gerät des Nodes hat danach eine Entität **Sidecar-Update**. Sie zeigt ein laufendes Update und nach einem Fehlschlag den Grund. Der Sensor **Sidecar Update** bleibt, wie er ist.
+
+```bash
+pve-sensors-control-setup pair     # neuer Einmal-Code
+pve-sensors-control-setup rotate   # Geheimnis ersetzen; Home Assistant muss neu gekoppelt werden
+systemctl status pve-sensors-control.service
+```
+
+- **Entität nicht verfügbar** oder die Adresse des Nodes hat sich geändert: Falls nötig den Installer erneut ausführen, einen neuen Code erzeugen und in den Optionen **Sidecar-Kopplung erneuern** wählen.
+- **Node neu installiert:** Zuerst **Sidecar-Kopplung entfernen** wählen, dann neu koppeln.
+- **Nicht mehr verwenden:** Kopplung in Home Assistant entfernen und den Installer erneut mit `n` ausführen.
+
+PBS-Nodes können automatische Updates nutzen, haben aber keine Update-Entität in Home Assistant.
 
 ## 5. Sidecar prüfen
 
