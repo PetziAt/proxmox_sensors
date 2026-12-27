@@ -161,7 +161,7 @@ class InstallerTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="installer-"))
         self.addCleanup(shutil.rmtree, self.root)
-        self.addCleanup(self.stop_services)
+        self.addCleanup(self.stop_services, self.root)
         for name in ("usr/local/bin", "usr/local/sbin", "etc/systemd/system", "run", "var/lib",
                      "var/tmp", "tools", "systemd", "web/main/scripts", f"web/{COMMIT}/scripts"):
             (self.root / name).mkdir(parents=True)
@@ -176,8 +176,8 @@ class InstallerTest(unittest.TestCase):
         self.installer = self.root / "install-sidecar.sh"
         self.installer.write_text(self.adapt("install-sidecar.sh"))
 
-    def stop_services(self):
-        for path in (self.root / "systemd").glob("*.pid"):
+    def stop_services(self, root=None):
+        for path in ((root or self.root) / "systemd").glob("*.pid"):
             number = int(path.read_text())
             try:
                 os.kill(number, signal.SIGKILL)
@@ -550,6 +550,50 @@ if command == "daemon-reload" and os.path.exists(root + "/var/lib/pve-sensors-up
         code, output = self.install("", "", "")
         self.assertEqual(code, 0, output)
         self.assert_installed(files)
+
+    def test_signal_during_the_update_does_not_undo_half_of_it(self):
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.setUp()
+            self.legacy_installation()
+            files = self.publish()
+            # Before the updater writes its journal it asks for the state of the timer.
+            (self.root / "tools/systemctl").write_text(SYSTEMCTL.replace("code = 0\n", f"""code = 0
+if command == "is-active" and units[0].endswith(".timer") and not os.path.exists(state + "sent"):
+    open(state + "sent", "w").close()
+    updater = os.getppid()
+    with open(f"/proc/{{updater}}/stat") as handle:
+        installer = int(handle.read().rsplit(")", 1)[1].split()[1])
+    os.kill(installer, {int(number)})
+    os.kill(updater, {int(number)})
+    time.sleep(0.5)
+""", 1))
+            code, output = self.install("", "y", "")
+            self.assertTrue(self.path("systemd/sent").exists())
+            self.assertEqual(code, 0, output)
+            self.assert_installed(files)
+            self.assertIn("AUTO_UPDATE=true", self.config())
+            self.assertIn("pve-sensors-update-recover.service", self.enabled())
+
+    def test_configuration_changed_during_the_questions_is_not_overwritten(self):
+        self.legacy_installation()
+        self.publish()
+        config = self.path("etc/proxmox-sensors/sidecar.conf")
+        (self.root / "tools/flock").write_text(f"#!/bin/sh\necho ALLOWED_IPS=10.0.0.7 >{config}\n")
+        (self.root / "tools/flock").chmod(0o755)
+        code, output = self.install("", "", "")
+        self.assertEqual(code, 1, output)
+        self.assertIn("was changed while you answered", output)
+        self.assertEqual(self.config(), ["ALLOWED_IPS=10.0.0.7"])
+
+    def test_used_port_is_asked_again(self):
+        self.publish()
+        with socket.socket() as other:
+            other.bind(("0.0.0.0", 0))
+            other.listen()
+            used = other.getsockname()[1]
+            code, output = self.install("10.0.0.1", "", "y", "", f"\x15{used}", f"\x15{self.control_port}")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Port {used} is already in use", output)
 
     def test_recovery_stays_if_the_first_update_cannot_be_undone(self):
         self.legacy_installation()
